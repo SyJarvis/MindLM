@@ -9,11 +9,11 @@ import json
 import torch
 from pathlib import Path
 
-project_root = Path(__file__).parent
+project_root = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(project_root))
 
 from transformers import AutoTokenizer
-from modeling_mindlm import MindLM, MindLMConfig
+from mindlm.modeling_mindlm import MindLM, MindLMConfig
 from training_utils import build_model_config, load_model_checkpoint
 
 
@@ -35,7 +35,7 @@ def export_model(config_name, checkpoint_path, output_dir, dtype="bfloat16", tok
 
     # 2. 加载与模型词表匹配的 tokenizer
     if tokenizer_path is None:
-        tokenizer_path = str(project_root / "qwen3_tokenizer")
+        tokenizer_path = str(project_root / "tokenizers" / "mindlm_tokenizer")
     tokenizer = AutoTokenizer.from_pretrained(tokenizer_path, trust_remote_code=True)
     print(f"Tokenizer 词表大小: {len(tokenizer)}")
 
@@ -77,7 +77,7 @@ def export_model(config_name, checkpoint_path, output_dir, dtype="bfloat16", tok
 
     # 复制模型代码文件（transformers trust_remote_code 需要这些文件）
     import shutil
-    src_dir = Path(__file__).parent
+    src_dir = project_root / "mindlm"
     for fname in ["modeling_mindlm.py"]:
         src = src_dir / fname
         if src.exists():
@@ -121,7 +121,7 @@ if __name__ == "__main__":
     parser.add_argument("--output_dir", type=str, required=True,
                         help="输出目录")
     parser.add_argument("--tokenizer_path", type=str, default=None,
-                        help="Tokenizer 目录；默认按模型配置选择")
+                        help="Tokenizer 目录；默认使用 tokenizers/mindlm_tokenizer")
     parser.add_argument("--dtype", type=str, default="bfloat16",
                         choices=["bfloat16", "float16", "float32"],
                         help="权重精度")

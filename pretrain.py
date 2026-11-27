@@ -1,13 +1,13 @@
-"""Train MindLM on fixed-length, pre-tokenized causal-LM data.
+"""Train MindLM on offline packed data or JSONL tokenized during training.
 
 The trainer consumes the packed dataset described in
-``docs/MindLM_Pretrain_Data_Format_v1.md``. A dataset prefix points to a
+``docs/pretrain.md``. A dataset prefix points to a
 ``.bin`` file containing ``uint32`` token records and a matching ``.json``
 manifest. Each record contains ``sequence_length + 1`` tokens; the first
 ``sequence_length`` tokens are inputs and the remaining tokens are targets.
 
-Runtime fingerprints, strict checkpoint state, and the resumable sampler are
-kept in named helpers so that the training loop only deals with optimization.
+Data checks, checkpoint state, and the resumable sampler are kept in named
+helpers so that the training loop only deals with optimization.
 """
 
 from __future__ import annotations
@@ -16,12 +16,9 @@ import argparse
 from contextlib import nullcontext
 from dataclasses import dataclass
 import hashlib
-import importlib.metadata
 import json
 import math
-import os
 from pathlib import Path
-import platform
 import random
 import time
 
@@ -31,8 +28,9 @@ from torch import optim
 from torch.utils.data import DataLoader
 from transformers import AutoTokenizer
 
-from dataset import PackedPretrainDataset
-from modeling_mindlm import MindLM
+from data_process.pretrain_stream import resolve_boundary_token
+from dataset import PackedPretrainDataset, StreamingPretrainDataset
+from mindlm.modeling_mindlm import MindLM
 from training_utils import (
     build_model_config,
     extract_model_state,
@@ -44,8 +42,8 @@ from training_utils import (
 REPOSITORY_ROOT = Path(__file__).resolve().parent
 CHECKPOINT_STATE_KEY = "pretrain"
 CHECKPOINT_STATE_VERSION = 2
-CHAT_EOS_TOKEN = "<|im_end|>"
 HASH_BLOCK_BYTES = 8 * 1024 * 1024
+DEFAULT_CORPUS = "/home/runke/MiniDLLM/data/pretrain_t2t.jsonl"
 MUTABLE_RESUME_KEYS = frozenset({
     "batch_size",
     "gradient_accumulation_steps",
@@ -57,44 +55,14 @@ MUTABLE_RESUME_KEYS = frozenset({
     "eval_batch_size",
 })
 MUTABLE_CONFIG_KEYS = frozenset({"gradient_checkpointing"})
-SOURCE_FILES = (
-    "pretrain.py",
-    "training_utils.py",
-    "modeling_mindlm.py",
-    "config.py",
-    "dataset.py",
-)
-RUNTIME_PACKAGES = (
-    "transformers",
-    "tokenizers",
-    "numpy",
-    "triton",
-    "pytorch-triton",
-    "flash-attn-4",
-    "flash-linear-attention",
-    "tilelang",
-    "apache-tvm-ffi",
-    "nvidia-cutlass-dsl",
-    "quack-kernels",
-)
-KERNEL_ENVIRONMENT_KEYS = (
-    "FLA_DISABLE_BACKEND_DISPATCH",
-    "FLA_TILELANG",
-    "FLA_FLASH_QLA",
-    "FLA_USE_TMA",
-    "TRITON_F32_DEFAULT",
-    "NVIDIA_TF32_OVERRIDE",
-    "TORCH_ALLOW_TF32_CUBLAS_OVERRIDE",
-    "CUBLAS_WORKSPACE_CONFIG",
-)
 
 
 @dataclass(frozen=True)
 class TrainingPlan:
     """The optimizer-update schedule derived from the dataset and CLI."""
 
-    batches_per_epoch: int
-    updates_per_epoch: int
+    batches_per_epoch: int | None
+    updates_per_epoch: int | None
     total_updates: int
     warmup_updates: int
 
@@ -107,13 +75,14 @@ class TrainingCursor:
     next_record: int = 0
     next_batch: int = 0
     global_update: int = 0
+    epoch_complete: bool = False
 
 
 def parse_args(argv=None):
     """Parse CLI options without touching files or initializing CUDA."""
 
     parser = argparse.ArgumentParser(
-        description="Train MindLM on packed pre-tokenized causal-LM data"
+        description="Train MindLM on packed tokens or streaming JSONL"
     )
     parser.add_argument(
         "--output_dir",
@@ -122,21 +91,27 @@ def parse_args(argv=None):
     )
     parser.add_argument(
         "--train_data_prefix",
-        required=True,
         help="Training prefix containing <prefix>.bin and <prefix>.json",
     )
     parser.add_argument(
         "--validation_data_prefix",
-        required=True,
         help="Held-out prefix containing <prefix>.bin and <prefix>.json",
     )
+    parser.add_argument("--data_mode", choices=("packed", "streaming"), default="packed")
+    parser.add_argument("--data_path", default=DEFAULT_CORPUS,
+                        help="Streaming JSONL corpus with a text field and optional source")
+    parser.add_argument("--schedule_updates", type=int, default=None,
+                        help="Streaming-only LR schedule length; epochs still end at natural EOF")
+    parser.add_argument("--heldout_ppm", type=int, default=5000)
+    parser.add_argument("--prefix_chars", type=int, default=30)
+    parser.add_argument("--shuffle_window", type=int, default=1024)
+    parser.add_argument("--validation_max_records", type=int, default=1024)
     parser.add_argument("--tokenizer_path", default=None)
     parser.add_argument(
         "--boundary_token",
         default=None,
         help=(
-            "Document boundary token used by packed data. Defaults to <|im_end|> "
-            "(legacy Qwen3 contract); mindlm_tokenizer uses </s>."
+            "Document boundary token, defaulting to the tokenizer EOS (</s> for mindlm)."
         ),
     )
     parser.add_argument(
@@ -168,7 +143,7 @@ def parse_args(argv=None):
     parser.add_argument("--grad_clip", type=float, default=1.0)
     parser.add_argument("--log_interval", type=int, default=100)
     parser.add_argument("--save_interval", type=int, default=1000)
-    parser.add_argument("--num_workers", type=int, default=4)
+    parser.add_argument("--num_workers", type=int, default=None)
     parser.add_argument("--prefetch_factor", type=int, default=4)
     parser.add_argument("--no_persistent_workers", action="store_true")
     parser.add_argument(
@@ -235,23 +210,38 @@ def parse_args(argv=None):
     if parsed.epochs is None:
         parsed.epochs = 3
     if parsed.tokenizer_path is None:
-        parsed.tokenizer_path = str(REPOSITORY_ROOT / "qwen3_tokenizer")
+        parsed.tokenizer_path = str(REPOSITORY_ROOT / "tokenizers" / "mindlm_tokenizer")
+    if parsed.num_workers is None:
+        parsed.num_workers = 0 if parsed.data_mode == "streaming" else 4
     return parsed
 
 
 def validate_args(args):
     """Validate arguments whose constraints depend on the training contract."""
 
-    if not getattr(args, "train_data_prefix", None) or not getattr(
-        args, "validation_data_prefix", None
-    ):
-        raise ValueError(
-            "pretraining requires separate --train_data_prefix and --validation_data_prefix"
-        )
-    train_prefix = Path(args.train_data_prefix).resolve()
-    validation_prefix = Path(args.validation_data_prefix).resolve()
-    if train_prefix == validation_prefix:
-        raise ValueError("training and validation prefixes must differ")
+    if args.data_mode == "streaming":
+        if args.train_data_prefix or args.validation_data_prefix:
+            raise ValueError("streaming mode uses --data_path, not packed data prefixes")
+        if args.schedule_updates is None or args.schedule_updates < 1:
+            raise ValueError("streaming mode requires positive --schedule_updates")
+        if args.num_workers != 0:
+            raise ValueError("streaming mode requires --num_workers 0 for exact resume")
+        if not 0 < args.heldout_ppm < 1_000_000:
+            raise ValueError("heldout_ppm must leave nonempty train and heldout fractions")
+        if min(args.prefix_chars, args.shuffle_window, args.validation_max_records) < 1:
+            raise ValueError("streaming prefix, window and validation limits must be positive")
+        train_prefix = validation_prefix = Path(args.data_path).resolve()
+    else:
+        if args.schedule_updates is not None:
+            raise ValueError("--schedule_updates is only valid in streaming mode")
+        if not args.train_data_prefix or not args.validation_data_prefix:
+            raise ValueError(
+                "pretraining requires separate --train_data_prefix and --validation_data_prefix"
+            )
+        train_prefix = Path(args.train_data_prefix).resolve()
+        validation_prefix = Path(args.validation_data_prefix).resolve()
+        if train_prefix == validation_prefix:
+            raise ValueError("training and validation prefixes must differ")
 
     for name in (
         "batch_size",
@@ -345,45 +335,29 @@ def fingerprint_data(dataset):
     }
 
 
-def resolve_boundary_token(tokenizer, requested=None):
-    """Resolve the document boundary token from the tokenizer.
+def fingerprint_stream(dataset, corpus_sha256):
+    """Describe the exact source and deterministic stream without tokenizing it."""
 
-    Defaults to the legacy Qwen3 chat EOS; tokenizers without it must pass an
-    explicit boundary token (mindlm_tokenizer uses ``</s>``).
-    """
-    convert = getattr(tokenizer, "convert_tokens_to_ids", None)
-    if not callable(convert):
-        raise ValueError("tokenizer must expose convert_tokens_to_ids")
-    vocabulary = tokenizer.get_vocab()
-    token = requested or CHAT_EOS_TOKEN
-    if token not in vocabulary:
-        raise ValueError(
-            f"tokenizer does not contain boundary token {token!r}; "
-            "pass --boundary_token explicitly"
-        )
-    token_id = convert(token)
-    if token_id is None or isinstance(token_id, (list, tuple)):
-        raise ValueError(f"tokenizer does not contain boundary token {token!r}")
-    token_id = int(token_id)
-    if not 0 <= token_id < len(tokenizer):
-        raise ValueError(f"invalid {token!r} id: {token_id}")
-    return token, token_id
-
-
-def chat_eos_id(tokenizer):
-    """Return the legacy Qwen3 chat EOS id (kept for compatibility)."""
-
-    _, token_id = resolve_boundary_token(tokenizer)
-    return token_id
+    return {
+        "corpus_path": str(dataset.corpus_path.resolve()),
+        "corpus_sha256": corpus_sha256,
+        "split": dataset.split,
+        "seed": dataset.seed,
+        "heldout_ppm": dataset.heldout_ppm,
+        "prefix_chars": dataset.prefix_chars,
+        "window_rows": dataset.window_rows,
+        "max_records": dataset.max_records,
+        "metadata": dict(dataset.metadata),
+    }
 
 
 def validate_dataset_boundary(dataset, expected_token_id):
-    """Reject a packed manifest built with a different chat boundary."""
+    """Reject a packed manifest built with a different document boundary."""
 
     declared = dataset.metadata.get("boundary_token_id")
     if declared is not None and int(declared) != expected_token_id:
         raise ValueError(
-            "packed dataset chat boundary does not match the selected tokenizer: "
+            "packed dataset document boundary does not match the selected tokenizer: "
             f"{declared} != {expected_token_id}"
         )
 
@@ -413,51 +387,6 @@ def fingerprint_tokenizer(tokenizer, path):
             json.dumps(tokenizer.special_tokens_map, default=str, sort_keys=True)
         ),
     }
-
-
-def fingerprint_runtime(device):
-    """Capture software, hardware, and kernel settings affecting reproducibility."""
-
-    packages = {}
-    for name in RUNTIME_PACKAGES:
-        try:
-            distribution = importlib.metadata.distribution(name)
-            record = distribution.read_text("RECORD") or ""
-            packages[name] = {
-                "version": distribution.version,
-                "record_sha256": hashlib.sha256(record.encode()).hexdigest(),
-            }
-        except importlib.metadata.PackageNotFoundError:
-            packages[name] = None
-
-    state = {
-        "python": platform.python_version(),
-        "torch": str(torch.__version__),
-        "torch_path": torch.__file__,
-        "torch_init_sha256": sha256_file(torch.__file__),
-        "cuda": torch.version.cuda,
-        "packages": packages,
-        "device_type": device.type,
-        "matmul_precision": torch.get_float32_matmul_precision(),
-        "deterministic_algorithms": torch.are_deterministic_algorithms_enabled(),
-        "source_sha256": {
-            name: sha256_file(REPOSITORY_ROOT / name) for name in SOURCE_FILES
-        },
-        "kernel_environment": {
-            key: os.environ.get(key) for key in KERNEL_ENVIRONMENT_KEYS
-        },
-    }
-    if device.type == "cuda":
-        state.update(
-            gpu_name=torch.cuda.get_device_name(device),
-            capability=list(torch.cuda.get_device_capability(device)),
-            cuda_device_count=torch.cuda.device_count(),
-            cudnn_version=torch.backends.cudnn.version(),
-            cudnn_deterministic=torch.backends.cudnn.deterministic,
-            cudnn_benchmark=torch.backends.cudnn.benchmark,
-            matmul_allow_tf32=torch.backends.cuda.matmul.allow_tf32,
-        )
-    return state
 
 
 def capture_rng_state(device):
@@ -599,10 +528,14 @@ def evaluate(model, loader, device, dtype, chunk_tokens):
 def build_training_plan(args, batches_per_epoch):
     """Derive optimizer and warmup counts from the full, unskipped schedule."""
 
-    updates_per_epoch = math.ceil(
-        batches_per_epoch / args.gradient_accumulation_steps
-    )
-    total_updates = args.epochs * updates_per_epoch
+    if args.data_mode == "streaming":
+        updates_per_epoch = None
+        total_updates = args.schedule_updates
+    else:
+        updates_per_epoch = math.ceil(
+            batches_per_epoch / args.gradient_accumulation_steps
+        )
+        total_updates = args.epochs * updates_per_epoch
     warmup_updates = (
         args.warmup_updates
         if args.warmup_updates is not None
@@ -624,7 +557,6 @@ def build_training_contract(
     train_dataset,
     validation_dataset,
     tokenizer,
-    device,
     plan,
     eval_batch_size,
 ):
@@ -649,6 +581,14 @@ def build_training_contract(
     boundary_token, boundary_token_id = resolve_boundary_token(
         tokenizer, getattr(args, "boundary_token", None)
     )
+    if args.data_mode == "streaming":
+        corpus_sha256 = sha256_file(train_dataset.corpus_path)
+        train_fingerprint = fingerprint_stream(train_dataset, corpus_sha256)
+        val_fingerprint = fingerprint_stream(validation_dataset, corpus_sha256)
+        contract.update(data_mode="streaming", schedule_updates=args.schedule_updates)
+    else:
+        train_fingerprint = fingerprint_data(train_dataset)
+        val_fingerprint = fingerprint_data(validation_dataset)
     contract.update(
         data_format={
             "format": PackedPretrainDataset.FORMAT,
@@ -658,16 +598,15 @@ def build_training_contract(
             "loss_mask_dtype": "uint8",
         },
         config=model_config.to_dict(),
-        train=fingerprint_data(train_dataset),
-        val=fingerprint_data(validation_dataset),
+        train=train_fingerprint,
+        val=val_fingerprint,
         tokenizer=fingerprint_tokenizer(tokenizer, args.tokenizer_path),
-        runtime=fingerprint_runtime(device),
         total_updates=plan.total_updates,
         updates_per_epoch=plan.updates_per_epoch,
         warmup_updates=plan.warmup_updates,
         eval_batch_size=eval_batch_size,
     )
-    if contract["train"]["bin_sha256"] == contract["val"]["bin_sha256"]:
+    if args.data_mode == "packed" and contract["train"]["bin_sha256"] == contract["val"]["bin_sha256"]:
         raise ValueError("training and validation token files are identical")
     return contract
 
@@ -710,9 +649,14 @@ def _seeded_loaders(
             persistent_workers=not getattr(args, "no_persistent_workers", False),
             prefetch_factor=getattr(args, "prefetch_factor", 4),
         )
+    train_batch_kwargs = (
+        {"batch_size": args.batch_size}
+        if args.data_mode == "streaming"
+        else {"batch_sampler": batch_sampler}
+    )
     train_loader = DataLoader(
         train_dataset,
-        batch_sampler=batch_sampler,
+        **train_batch_kwargs,
         generator=torch.Generator().manual_seed(args.seed),
         **loader_kwargs,
     )
@@ -737,39 +681,18 @@ def _load_resume_state(path):
     if (
         metadata.get("training_stage") != "pretrain"
         or not isinstance(state, dict)
-        or state.get("version") not in (1, CHECKPOINT_STATE_VERSION)
+        or state.get("version") != CHECKPOINT_STATE_VERSION
     ):
         raise ValueError("pretraining resume requires a complete pretraining checkpoint")
-    required = {"epoch", "next_batch", "global_update", "contract", "rng"}
+    required = {
+        "epoch", "next_record", "next_batch", "global_update", "epoch_complete",
+        "contract", "schedule", "optimizer_step", "last_metrics", "rng",
+    }
     if not required <= state.keys():
         missing = sorted(required - state.keys())
         raise ValueError(f"pretraining checkpoint is missing state fields: {missing}")
-    if state["version"] == 1:
-        batch_size = state["contract"].get("batch_size")
-        if not isinstance(batch_size, int) or batch_size < 1:
-            raise ValueError("legacy pretraining checkpoint has invalid batch_size")
-        state = dict(state)
-        state["version"] = CHECKPOINT_STATE_VERSION
-        train_sequences = state["contract"].get("train", {}).get("num_sequences")
-        if not isinstance(train_sequences, int) or train_sequences < 1:
-            raise ValueError("legacy pretraining checkpoint has invalid train size")
-        state["next_record"] = min(state["next_batch"] * batch_size, train_sequences)
-        state["schedule"] = {
-            "total_updates": state["contract"].get("total_updates"),
-            "warmup_updates": state["contract"].get("warmup_updates"),
-            "base_learning_rate": state["contract"].get("learning_rate"),
-        }
-        optimizer_groups = metadata.get("optimizer", {}).get("param_groups", [])
-        state["optimizer_step"] = {
-            "learning_rate": optimizer_groups[0].get("lr") if optimizer_groups else None,
-        }
-        state["last_metrics"] = None
-        state["legacy_contract"] = True
-        return metadata, state
-    required_v2 = {"next_record", "schedule", "optimizer_step", "last_metrics"}
-    if not required_v2 <= state.keys():
-        missing = sorted(required_v2 - state.keys())
-        raise ValueError(f"pretraining checkpoint is missing state fields: {missing}")
+    if not isinstance(state["epoch_complete"], bool):
+        raise ValueError("pretraining checkpoint requires an explicit epoch_complete flag")
     return metadata, state
 
 
@@ -784,8 +707,16 @@ def _validate_resume_cursor(metadata, state, train_size, args):
         next_record=state["next_record"],
         next_batch=state["next_batch"],
         global_update=state["global_update"],
+        epoch_complete=state["epoch_complete"],
     )
-    if not 0 <= cursor.epoch < args.epochs or not 0 <= cursor.next_record <= train_size:
+    if (
+        any(type(value) is not int for value in (
+            cursor.epoch, cursor.next_record, cursor.next_batch, cursor.global_update
+        ))
+        or not 0 <= cursor.epoch < args.epochs
+        or cursor.next_record < 0
+        or (train_size is not None and cursor.next_record > train_size)
+    ):
         raise ValueError("invalid pretraining resume cursor")
     saved_expected_batch = math.ceil(cursor.next_record / saved_batch_size)
     if cursor.next_batch != saved_expected_batch:
@@ -795,11 +726,26 @@ def _validate_resume_cursor(metadata, state, train_size, args):
     if (
         metadata.get("epoch") != cursor.epoch
         or metadata.get("step") != cursor.global_update
-        or metadata.get("epoch_complete") != (cursor.next_record == train_size)
+        or metadata.get("epoch_complete") != cursor.epoch_complete
+        or (train_size is not None and cursor.epoch_complete != (cursor.next_record == train_size))
     ):
         raise ValueError("pretraining checkpoint metadata and resume cursor disagree")
     cursor.next_batch = math.ceil(cursor.next_record / args.batch_size)
     return cursor
+
+
+def batches_with_last(loader):
+    """Mark natural EOF using one batch of lookahead, without requiring len()."""
+
+    iterator = iter(loader)
+    try:
+        batch = next(iterator)
+    except StopIteration:
+        return
+    for following in iterator:
+        yield batch, False
+        batch = following
+    yield batch, True
 
 
 class PackedPretrainTrainer:
@@ -807,6 +753,7 @@ class PackedPretrainTrainer:
 
     def __init__(self, args):
         self.args = args
+        self.streaming = args.data_mode == "streaming"
         self.train_prefix, self.validation_prefix, self.eval_batch_size = validate_args(args)
         self.output_dir = Path(args.output_dir)
         if not args.resume_from and any(
@@ -838,20 +785,41 @@ class PackedPretrainTrainer:
             self.tokenizer, getattr(args, "boundary_token", None)
         )
         self.boundary_token = boundary_token
-        self.train_dataset = PackedPretrainDataset(
-            self.train_prefix, self.model_config.max_seq_len, len(self.tokenizer),
-            boundary_token=self.boundary_token,
-        )
-        self.validation_dataset = PackedPretrainDataset(
-            self.validation_prefix, self.model_config.max_seq_len, len(self.tokenizer),
-            boundary_token=self.boundary_token,
-        )
+        if self.streaming:
+            stream_kwargs = {
+                "corpus_path": self.train_prefix,
+                "tokenizer": self.tokenizer,
+                "max_length": self.model_config.max_seq_len,
+                "seed": args.seed,
+                "heldout_ppm": args.heldout_ppm,
+                "prefix_chars": args.prefix_chars,
+                "window_rows": args.shuffle_window,
+                "boundary_token": self.boundary_token,
+            }
+            self.train_dataset = StreamingPretrainDataset(split="train", **stream_kwargs)
+            self.validation_dataset = StreamingPretrainDataset(
+                split="heldout", max_records=args.validation_max_records, **stream_kwargs
+            )
+            self.train_size = None
+            self.batch_sampler = None
+            batches_per_epoch = None
+        else:
+            self.train_dataset = PackedPretrainDataset(
+                self.train_prefix, self.model_config.max_seq_len, len(self.tokenizer),
+                boundary_token=self.boundary_token,
+            )
+            self.validation_dataset = PackedPretrainDataset(
+                self.validation_prefix, self.model_config.max_seq_len, len(self.tokenizer),
+                boundary_token=self.boundary_token,
+            )
+            self.train_size = len(self.train_dataset)
+            self.batch_sampler = ResumableBatchSampler(
+                self.train_size, args.batch_size, args.seed
+            )
+            batches_per_epoch = len(self.batch_sampler)
         validate_dataset_boundary(self.train_dataset, boundary_token_id)
         validate_dataset_boundary(self.validation_dataset, boundary_token_id)
-        self.batch_sampler = ResumableBatchSampler(
-            len(self.train_dataset), args.batch_size, args.seed
-        )
-        self.plan = build_training_plan(args, len(self.batch_sampler))
+        self.plan = build_training_plan(args, batches_per_epoch)
         self.schedule = {
             "total_updates": self.plan.total_updates,
             "warmup_updates": self.plan.warmup_updates,
@@ -863,7 +831,6 @@ class PackedPretrainTrainer:
             self.train_dataset,
             self.validation_dataset,
             self.tokenizer,
-            self.device,
             self.plan,
             self.eval_batch_size,
         )
@@ -889,10 +856,10 @@ class PackedPretrainTrainer:
                     != _resume_contract_signature(self.contract).get(key)
                 ]
                 raise ValueError(
-                    f"pretraining resume contract mismatch: {changed}; math/config/data/tokenizer/backend/runtime must agree"
+                    f"pretraining resume contract mismatch: {changed}; model/data/tokenizer/training settings must agree"
                 )
             self.cursor = _validate_resume_cursor(
-                checkpoint_metadata, self.resume_state, len(self.train_dataset), args
+                checkpoint_metadata, self.resume_state, self.train_size, args
             )
             self.schedule = dict(self.resume_state["schedule"])
             if self.schedule["base_learning_rate"] != self.contract["learning_rate"]:
@@ -954,7 +921,7 @@ class PackedPretrainTrainer:
         return run
 
     def save_progress(self, destination=None):
-        """Atomically save the exact cursor and runtime state."""
+        """Atomically save the exact cursor and training state."""
 
         path = destination or self.output_dir / f"mindlm_pretrain_{self.args.model_config}_latest.pt"
         checkpoint_metrics = None
@@ -970,6 +937,7 @@ class PackedPretrainTrainer:
             "next_record": self.cursor.next_record,
             "next_batch": self.cursor.next_batch,
             "global_update": self.cursor.global_update,
+            "epoch_complete": self.cursor.epoch_complete,
             "contract": self.contract,
             "schedule": dict(self.schedule),
             "optimizer_step": {
@@ -986,7 +954,7 @@ class PackedPretrainTrainer:
             self.model_config,
             self.cursor.epoch,
             self.cursor.global_update,
-            self.cursor.next_record == len(self.train_dataset),
+            self.cursor.epoch_complete,
             training_stage="pretrain",
             wandb_run_id=self.wandb_run_id,
             extra_state={CHECKPOINT_STATE_KEY: state},
@@ -1001,8 +969,9 @@ class PackedPretrainTrainer:
         print(
             f"Pretrain config={self.args.model_config} "
             f"params={sum(p.numel() for p in self.model.parameters())} "
-            f"train_sequences={len(self.train_dataset)} "
-            f"val_sequences={len(self.validation_dataset)} "
+            f"data_mode={self.args.data_mode} "
+            f"train_sequences={self.train_size if self.train_size is not None else 'unknown'} "
+            f"val_sequences={('at_most_' + str(self.args.validation_max_records)) if self.streaming else len(self.validation_dataset)} "
             f"batches_per_epoch={self.plan.batches_per_epoch} "
             f"updates_per_epoch={self.plan.updates_per_epoch} "
             f"total_updates={self.plan.total_updates} "
@@ -1065,10 +1034,20 @@ class PackedPretrainTrainer:
 
         stopped = False
         for epoch in range(self.cursor.epoch, self.args.epochs):
-            self.batch_sampler.set_epoch(epoch)
+            if epoch == self.cursor.epoch and self.cursor.epoch_complete:
+                if self.streaming:
+                    self.train_dataset.set_start_record(self.cursor.next_record)
+                    if next(iter(self.train_dataset), None) is not None:
+                        raise ValueError("completed streaming checkpoint has unread records")
+                continue
             start_record = self.cursor.next_record if epoch == self.cursor.epoch else 0
-            self.batch_sampler.set_start_record(start_record)
+            if self.streaming:
+                self.train_dataset.set_start_record(start_record)
+            else:
+                self.batch_sampler.set_epoch(epoch)
+                self.batch_sampler.set_start_record(start_record)
             self.cursor.epoch = epoch
+            self.cursor.epoch_complete = False
             self.cursor.next_record = start_record
             self.cursor.next_batch = math.ceil(start_record / self.args.batch_size)
             records_consumed = start_record
@@ -1076,7 +1055,9 @@ class PackedPretrainTrainer:
             window_loss = 0.0
             window_start = time.monotonic()
 
-            for local_batch_number, batch in enumerate(self.train_loader, 1):
+            had_batch = False
+            for batch, is_epoch_end in batches_with_last(self.train_loader):
+                had_batch = True
                 input_ids, targets, loss_mask = batch
                 records_consumed += input_ids.size(0)
                 batch_number = math.ceil(records_consumed / self.args.batch_size)
@@ -1109,7 +1090,6 @@ class PackedPretrainTrainer:
                 pending_batches += 1
                 del loss_sum, input_ids, targets, loss_mask
 
-                is_epoch_end = records_consumed == len(self.train_dataset)
                 if (
                     pending_batches != self.args.gradient_accumulation_steps
                     and not is_epoch_end
@@ -1119,6 +1099,7 @@ class PackedPretrainTrainer:
                 grad_norm, lr = self._optimizer_update(supervised_tokens)
                 self.cursor.next_record = records_consumed
                 self.cursor.next_batch = math.ceil(records_consumed / self.args.batch_size)
+                self.cursor.epoch_complete = is_epoch_end
                 epoch_complete = is_epoch_end
                 stopped = bool(
                     self.args.limit_updates
@@ -1133,6 +1114,8 @@ class PackedPretrainTrainer:
                     epoch,
                     time.monotonic() - window_start,
                 )
+                if self.streaming and epoch_complete:
+                    metrics["train_discarded_tail_tokens"] = self.train_dataset.stats["discarded_tail_tokens"]
                 eval_due = epoch_complete or stopped or (
                     self.args.eval_interval
                     and self.cursor.global_update % self.args.eval_interval == 0
@@ -1173,19 +1156,26 @@ class PackedPretrainTrainer:
                 window_start = time.monotonic()
                 if stopped:
                     break
+            if not had_batch:
+                raise ValueError("training stream has no records remaining at the saved cursor")
             if stopped:
                 break
 
         self.save_progress()
-        status = (
-            "paused"
-            if stopped and self.cursor.global_update < self.schedule["total_updates"]
-            else "complete"
-        )
+        epochs_complete = self.cursor.epoch_complete and self.cursor.epoch == self.args.epochs - 1
+        status = "complete" if epochs_complete else "paused"
         print(
-            f"Pretrain {status} update={self.cursor.global_update}/{self.schedule['total_updates']}",
+            f"Pretrain {status} update={self.cursor.global_update}/{self.schedule['total_updates']} "
+            f"epochs_complete={epochs_complete}",
             flush=True,
         )
+        if self.streaming:
+            print(
+                f"Streaming actual_updates={self.cursor.global_update} "
+                f"schedule_updates={self.schedule['total_updates']} "
+                f"epochs_completed={self.cursor.epoch + int(self.cursor.epoch_complete)}",
+                flush=True,
+            )
         if self.wandb is not None:
             self.wandb.finish()
 

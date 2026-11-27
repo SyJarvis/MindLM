@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 
 
-CONFIG_DIR = Path(__file__).resolve().parent / "config"
+CONFIG_DIR = Path(__file__).resolve().parent.parent / "config"
 SUPPORTED_CONFIGS = ("mindlm_0.2b_gdn",)
 
 

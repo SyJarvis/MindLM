@@ -1,6 +1,5 @@
-"""Numerical and configuration contracts for the opt-in GDN V3 model."""
+"""Model configuration, forward/generation contracts and attention numerics."""
 
-import copy
 import math
 import unittest
 from unittest import mock
@@ -8,9 +7,9 @@ from unittest import mock
 import torch
 import torch.nn.functional as F
 
-import modeling_mindlm
-from config import load_config
-from modeling_mindlm import Attention, GatedDeltaNet, MindLM, MindLMConfig, l2norm
+from mindlm import modeling_mindlm
+from mindlm.config import load_config
+from mindlm.modeling_mindlm import Attention, GatedDeltaNet, MindLM, MindLMConfig, l2norm
 from training_utils import masked_lm_head_loss
 
 
@@ -23,8 +22,8 @@ def small_config(**overrides):
     return MindLMConfig(**values)
 
 
-class GDNV3ConfigAndInitializationTest(unittest.TestCase):
-    def test_named_config_and_round_trip_preserve_explicit_v3_choices(self):
+class ModelConfigTest(unittest.TestCase):
+    def test_named_config_round_trip_preserves_architecture_and_backends(self):
         config = MindLMConfig(**load_config("mindlm_0.2b_gdn"))
         self.assertEqual((config.dim, config.n_layers, config.n_heads, config.n_kv_heads), (768, 16, 12, 3))
         self.assertEqual((config.linear_attn_heads, config.dim // config.n_heads), (3, 64))
@@ -88,7 +87,44 @@ class GDNV3ConfigAndInitializationTest(unittest.TestCase):
             torch.testing.assert_close(parameter, before[name], rtol=0, atol=0)
 
 
-class GDNV3NumericsTest(unittest.TestCase):
+class ModelForwardTest(unittest.TestCase):
+    def test_forward_returns_vocab_logits(self):
+        input_ids = torch.randint(0, 32, (2, 6))
+
+        dense = MindLM(small_config(dim=16, vocab_size=32, max_seq_len=12, hidden_dim=32)).eval()
+        dense_output = dense(input_ids=input_ids)
+        self.assertEqual(tuple(dense_output.logits.shape), (2, 6, 32))
+
+    def test_generation_stops_at_context_limit(self):
+        model = MindLM(small_config(dim=16, vocab_size=32, max_seq_len=12, hidden_dim=32)).eval()
+        full_prompt = torch.randint(0, 32, (2, model.config.max_seq_len))
+        self.assertTrue(torch.equal(model.generate(full_prompt, max_new_tokens=4), full_prompt))
+
+    def test_hidden_only_matches_logits_and_gradients_without_executing_head(self):
+        torch.manual_seed(407)
+        model = MindLM(small_config(gradient_checkpointing="all")).train()
+        input_ids = torch.randint(67, (2, 7))
+        targets = torch.randint(67, (2, 7))
+        mask = torch.ones_like(targets)
+        mask[:, :3] = 0
+        regular = model(input_ids=input_ids)
+        expected = F.cross_entropy(regular.logits[mask.bool()], targets[mask.bool()])
+        expected.backward()
+        reference_grads = {name: parameter.grad.clone() for name, parameter in model.named_parameters()}
+        model.zero_grad(set_to_none=True)
+        with mock.patch.object(model.output, "forward", side_effect=AssertionError("head must not execute")):
+            hidden_only = model(input_ids=input_ids, return_logits=False)
+        self.assertIsNone(hidden_only.logits)
+        torch.testing.assert_close(model.output(hidden_only.last_hidden_state), regular.logits)
+        actual = masked_lm_head_loss(model.output, hidden_only.last_hidden_state, targets, mask, chunk_tokens=2)
+        actual.backward()
+        for name, parameter in model.named_parameters():
+            torch.testing.assert_close(parameter.grad, reference_grads[name], rtol=3e-5, atol=2e-6)
+        with self.assertRaisesRegex(ValueError, "labels require"):
+            model(input_ids=input_ids, labels=targets, return_logits=False)
+
+
+class GatedDeltaRuleTest(unittest.TestCase):
     def test_delta_correction_overwrites_repeated_association(self):
         module = GatedDeltaNet(small_config())
         q = torch.tensor([[[[1., 0.]], [[1., 0.]]]])
@@ -144,31 +180,52 @@ class GDNV3NumericsTest(unittest.TestCase):
         expected = ((q_norm * k_norm).sum(-1, keepdim=True) * value.float() / 8).bfloat16()
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
-    def test_hidden_only_matches_logits_and_gradients_without_executing_head(self):
-        torch.manual_seed(407)
-        model = MindLM(small_config(gradient_checkpointing="all")).train()
-        input_ids = torch.randint(67, (2, 7))
-        targets = torch.randint(67, (2, 7))
-        mask = torch.ones_like(targets)
-        mask[:, :3] = 0
-        regular = model(input_ids=input_ids)
-        expected = F.cross_entropy(regular.logits[mask.bool()], targets[mask.bool()])
-        expected.backward()
-        reference_grads = {name: parameter.grad.clone() for name, parameter in model.named_parameters()}
-        model.zero_grad(set_to_none=True)
-        with mock.patch.object(model.output, "forward", side_effect=AssertionError("head must not execute")):
-            hidden_only = model(input_ids=input_ids, return_logits=False)
-        self.assertIsNone(hidden_only.logits)
-        torch.testing.assert_close(model.output(hidden_only.last_hidden_state), regular.logits)
-        actual = masked_lm_head_loss(model.output, hidden_only.last_hidden_state, targets, mask, chunk_tokens=2)
-        actual.backward()
-        for name, parameter in model.named_parameters():
-            torch.testing.assert_close(parameter.grad, reference_grads[name], rtol=3e-5, atol=2e-6)
-        with self.assertRaisesRegex(ValueError, "labels require"):
-            model(input_ids=input_ids, labels=targets, return_logits=False)
+    def test_complete_gated_delta_rule_matches_token_recurrence_and_backpropagates(self):
+        config = small_config(dim=16, vocab_size=32, max_seq_len=12, hidden_dim=32)
+        module = GatedDeltaNet(config).double()
+        batch, length = 2, 5
+        heads, dim = module.num_v_heads, module.head_v_dim
+        query = torch.randn(batch, length, heads, dim, dtype=torch.float64, requires_grad=True)
+        key = torch.randn_like(query, requires_grad=True)
+        value = torch.randn(batch, length, heads, dim, dtype=torch.float64, requires_grad=True)
+        g = -torch.rand(batch, length, heads, dtype=torch.float64)
+        beta = torch.rand(batch, length, heads, dtype=torch.float64)
+
+        actual = module.gated_delta_rule_attention(query, key, value, g, beta, chunk_size=2)
+
+        q_ref = l2norm(query.transpose(1, 2), dim=-1) * (dim ** -0.5)
+        k_ref = l2norm(key.transpose(1, 2), dim=-1)
+        v_ref = value.transpose(1, 2)
+        g_ref = g.transpose(1, 2)
+        b_ref = beta.transpose(1, 2)
+        state = torch.zeros(batch, heads, dim, dim, dtype=torch.float64)
+        expected = []
+        for t in range(length):
+            state = state * torch.exp(g_ref[:, :, t]).unsqueeze(-1).unsqueeze(-1)
+            predicted = torch.einsum("bhd,bhdv->bhv", k_ref[:, :, t], state)
+            residual = b_ref[:, :, t].unsqueeze(-1) * (v_ref[:, :, t] - predicted)
+            state = state + k_ref[:, :, t].unsqueeze(-1) * residual.unsqueeze(-2)
+            expected.append(torch.einsum("bhd,bhdv->bhv", q_ref[:, :, t], state))
+        expected = torch.stack(expected, dim=2).transpose(1, 2)
+
+        torch.testing.assert_close(actual, expected, rtol=1e-6, atol=1e-7)
+        actual.sum().backward()
+        self.assertTrue(torch.isfinite(query.grad).all())
+        self.assertTrue(torch.isfinite(key.grad).all())
+        self.assertTrue(torch.isfinite(value.grad).all())
+
+        first, state = module.gated_delta_rule_attention(
+            query.detach()[:, :3], key.detach()[:, :3], value.detach()[:, :3],
+            g[:, :3], beta[:, :3], chunk_size=2, return_state=True,
+        )
+        second = module.gated_delta_rule_attention(
+            query.detach()[:, 3:], key.detach()[:, 3:], value.detach()[:, 3:],
+            g[:, 3:], beta[:, 3:], initial_state=state, chunk_size=2,
+        )
+        torch.testing.assert_close(torch.cat((first, second), dim=1), actual.detach())
 
 
-class GDNV3BackendTest(unittest.TestCase):
+class AttentionBackendTest(unittest.TestCase):
     def test_cpu_uses_reference_and_sdpa_even_with_explicit_cuda_backends(self):
         model = MindLM(small_config(linear_attn_backend="fla", attention_backend="flash_attn_4")).eval()
         with mock.patch.object(modeling_mindlm, "_fla_chunk_gdr", side_effect=AssertionError("no FLA on CPU")), \
@@ -215,6 +272,29 @@ class GDNV3BackendTest(unittest.TestCase):
         with mock.patch.object(modeling_mindlm, "_flash_attn_4", mock.Mock()):
             with self.assertRaisesRegex(ValueError, "nonzero attention dropout"):
                 module._flash_attention(q, q, q)
+
+    def test_fla_adapter_receives_the_configured_chunk_size(self):
+        config = small_config(dim=16, vocab_size=32, max_seq_len=12, hidden_dim=32)
+        config.linear_attn_chunk_size = 32
+        module = GatedDeltaNet(config)
+        shape = (1, 3, module.num_v_heads, module.head_v_dim)
+        query = torch.randn(shape)
+        key = torch.randn(shape)
+        value = torch.randn(shape)
+        g = -torch.rand(shape[:-1])
+        beta = torch.rand(shape[:-1])
+        received = {}
+
+        def fake_fla(q, k, v, gate, beta_value, **kwargs):
+            received.update(kwargs)
+            return q, None
+
+        with mock.patch.object(modeling_mindlm, "_fla_chunk_gdr", fake_fla):
+            output = module.gated_delta_rule_fla(query, key, value, g, beta)
+
+        self.assertEqual(tuple(output.shape), shape)
+        self.assertEqual(received["chunk_size"], 32)
+        self.assertTrue(received["use_qk_l2norm_in_kernel"])
 
 
 if __name__ == "__main__":

@@ -1,0 +1,167 @@
+"""Shared masked-loss numerics and training-checkpoint serialization."""
+
+import copy
+import tempfile
+import unittest
+
+import torch
+import torch.nn.functional as F
+
+import training_utils
+from mindlm.modeling_mindlm import MindLM, MindLMConfig
+
+
+class MaskedLossTest(unittest.TestCase):
+    def test_chunked_ce_matches_full_fp32_loss_and_gradients(self):
+        torch.manual_seed(7)
+        logits = torch.randn(2, 5, 17, requires_grad=True)
+        targets = torch.randint(17, (2, 5))
+        mask = torch.tensor([[0, 1, 0.25, 2, 0], [1, 0, 1, 0.5, 1]])
+        reference_logits = logits.detach().clone().requires_grad_()
+        expected = (F.cross_entropy(reference_logits.flatten(0, 1), targets.flatten(), reduction="none")
+                    * mask.flatten()).sum() / mask.sum()
+        actual, count = training_utils.chunked_masked_ce_loss(logits, targets, mask, chunk_tokens=2)
+        torch.testing.assert_close(actual, expected)
+        self.assertEqual(count.item(), mask.sum().item())
+        actual.backward()
+        expected.backward()
+        torch.testing.assert_close(logits.grad, reference_logits.grad)
+
+    def test_bfloat16_mask_count_is_not_rounded(self):
+        logits = torch.zeros(1, 257, 3, dtype=torch.bfloat16, requires_grad=True)
+        targets = torch.zeros(1, 257, dtype=torch.long)
+        mask = torch.ones(1, 257, dtype=torch.bfloat16)
+        actual, count = training_utils.chunked_masked_ce_loss(logits, targets, mask, chunk_tokens=31)
+        self.assertEqual(count.item(), 257)
+        torch.testing.assert_close(actual, torch.tensor(3.0).log())
+        actual.backward()
+        expected_logits = logits.detach().float().requires_grad_()
+        F.cross_entropy(expected_logits.flatten(0, 1), targets.flatten()).backward()
+        torch.testing.assert_close(logits.grad.float(), expected_logits.grad, rtol=0.008, atol=1e-5)
+
+    def test_zero_mask_returns_differentiable_zero(self):
+        logits = torch.randn(2, 3, 7, requires_grad=True)
+        loss, count = training_utils.chunked_masked_ce_loss(
+            logits, torch.zeros(2, 3, dtype=torch.long), torch.zeros(2, 3), chunk_tokens=2,
+        )
+        self.assertEqual(count.item(), 0)
+        self.assertEqual(loss.item(), 0)
+        loss.backward()
+        self.assertEqual(logits.grad.abs().sum().item(), 0)
+
+    def test_ce_forward_does_not_retain_fp32_vocab_buffers(self):
+        logits = torch.randn(2, 7, 31, dtype=torch.bfloat16, requires_grad=True)
+        saved = []
+
+        def pack(tensor):
+            saved.append((tuple(tensor.shape), tensor.dtype))
+            return tensor
+
+        with torch.autograd.graph.saved_tensors_hooks(pack, lambda tensor: tensor):
+            loss, _ = training_utils.chunked_masked_ce_loss(
+                logits, torch.zeros(2, 7, dtype=torch.long), torch.ones(2, 7), chunk_tokens=3,
+            )
+        self.assertFalse([
+            shape for shape, dtype in saved if len(shape) >= 2 and shape[-1] == 31 and dtype == torch.float32
+        ], saved)
+        loss.backward()
+        self.assertTrue(torch.isfinite(logits.grad).all())
+
+    def test_lm_head_chunks_match_full_projection_loss_and_gradients(self):
+        torch.manual_seed(8)
+        hidden = torch.randn(2, 5, 8, requires_grad=True)
+        head = torch.nn.Linear(8, 17, bias=False)
+        reference_hidden = hidden.detach().clone().requires_grad_()
+        reference_head = copy.deepcopy(head)
+        targets = torch.randint(17, (2, 5))
+        mask = torch.tensor([[0, 1, 0.25, 2, 0], [1, 0, 1, 0.5, 1]])
+        expected = (F.cross_entropy(reference_head(reference_hidden).flatten(0, 1), targets.flatten(), reduction="none")
+                    * mask.flatten()).sum() / mask.sum()
+        actual = training_utils.masked_lm_head_loss(head, hidden, targets, mask, chunk_tokens=2)
+        torch.testing.assert_close(actual, expected)
+        actual.backward()
+        expected.backward()
+        torch.testing.assert_close(hidden.grad, reference_hidden.grad)
+        torch.testing.assert_close(head.weight.grad, reference_head.weight.grad)
+
+    def test_lm_head_uses_exact_bfloat16_mask_count(self):
+        hidden = torch.ones(1, 257, 2, requires_grad=True)
+        head = torch.nn.Linear(2, 3, bias=False)
+        torch.nn.init.zeros_(head.weight)
+        loss = training_utils.masked_lm_head_loss(
+            head, hidden, torch.zeros(1, 257, dtype=torch.long),
+            torch.ones(1, 257, dtype=torch.bfloat16), chunk_tokens=31,
+        )
+        torch.testing.assert_close(loss, torch.tensor(3.0).log())
+        loss.backward()
+        torch.testing.assert_close(head.weight.grad, torch.tensor([[-2 / 3, -2 / 3], [1 / 3, 1 / 3], [1 / 3, 1 / 3]]))
+
+    def test_zero_lm_head_mask_has_zero_hidden_and_weight_gradients(self):
+        hidden = torch.randn(2, 3, 8, requires_grad=True)
+        head = torch.nn.Linear(8, 17, bias=False)
+        loss = training_utils.masked_lm_head_loss(
+            head, hidden, torch.zeros(2, 3, dtype=torch.long), torch.zeros(2, 3), chunk_tokens=2,
+        )
+        self.assertEqual(loss.item(), 0)
+        loss.backward()
+        self.assertEqual(hidden.grad.abs().sum().item(), 0)
+        self.assertTrue(head.weight.grad is None or head.weight.grad.abs().sum().item() == 0)
+
+    def test_lm_head_forward_does_not_retain_vocab_sized_activations(self):
+        hidden = torch.randn(2, 7, 8, requires_grad=True)
+        head = torch.nn.Linear(8, 31, bias=False)
+        saved = []
+
+        def pack(tensor):
+            saved.append(tuple(tensor.shape))
+            return tensor
+
+        with torch.autograd.graph.saved_tensors_hooks(pack, lambda tensor: tensor):
+            loss = training_utils.masked_lm_head_loss(
+                head, hidden, torch.zeros(2, 7, dtype=torch.long), torch.ones(2, 7), chunk_tokens=3,
+            )
+        self.assertFalse([shape for shape in saved if len(shape) >= 2 and shape[-1] == 31], saved)
+        loss.backward()
+        self.assertTrue(torch.isfinite(hidden.grad).all())
+        self.assertTrue(torch.isfinite(head.weight.grad).all())
+
+    def test_language_model_loss_excludes_unsupervised_tokens(self):
+        logits = torch.tensor([[[2.0, 0.0], [0.0, 2.0]]])
+        targets = torch.tensor([[0, 1]])
+        mask = torch.tensor([[1, 0]])
+        expected = torch.nn.functional.cross_entropy(logits[:, :1].reshape(-1, 2), targets[:, :1].reshape(-1))
+        self.assertTrue(torch.allclose(training_utils.masked_language_model_loss(logits, targets, mask), expected))
+
+
+class CheckpointTest(unittest.TestCase):
+    def test_checkpoint_round_trip(self):
+        model = MindLM(MindLMConfig(
+            dim=16, n_layers=2, n_heads=4, n_kv_heads=2, linear_attn_heads=2,
+            vocab_size=32, max_seq_len=12, hidden_dim=32, multiple_of=8,
+            layer_types=["attention", "linear_attention"],
+        ))
+        optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+        scaler = torch.amp.GradScaler("cpu", enabled=False)
+
+        with tempfile.TemporaryDirectory() as directory:
+            checkpoint_path = f"{directory}/checkpoint.pt"
+            training_utils.save_training_checkpoint(
+                checkpoint_path,
+                model,
+                optimizer,
+                scaler,
+                model.config,
+                epoch=2,
+                step=7,
+                epoch_complete=False,
+                training_stage="pretrain",
+            )
+            checkpoint = torch.load(checkpoint_path, weights_only=True)
+
+        self.assertEqual(checkpoint["training_stage"], "pretrain")
+        self.assertEqual(checkpoint["step"], 7)
+        self.assertEqual(set(training_utils.extract_model_state(checkpoint)), set(model.state_dict()))
+
+
+if __name__ == "__main__":
+    unittest.main()

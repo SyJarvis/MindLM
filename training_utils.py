@@ -23,11 +23,11 @@ def cosine_learning_rate(step, total_steps, warmup_steps, base_lr, min_lr_ratio=
     return min_lr + 0.5 * (1.0 + math.cos(math.pi * progress)) * (base_lr - min_lr)
 
 try:
-    from .config import load_config
-    from .modeling_mindlm import MindLMConfig
+    from .mindlm.config import load_config
+    from .mindlm.modeling_mindlm import MindLMConfig
 except ImportError:
-    from config import load_config
-    from modeling_mindlm import MindLMConfig
+    from mindlm.config import load_config
+    from mindlm.modeling_mindlm import MindLMConfig
 
 
 def build_model_config(name: str, tokenizer=None) -> MindLMConfig:
