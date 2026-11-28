@@ -134,7 +134,7 @@ def parse_args(argv=None):
     parser.add_argument(
         "--learning_rate",
         type=float,
-        default=2e-4,
+        default=5e-4,
     )
     parser.add_argument(
         "--gradient_accumulation_steps",
@@ -147,11 +147,7 @@ def parse_args(argv=None):
     parser.add_argument("--num_workers", type=int, default=None)
     parser.add_argument("--prefetch_factor", type=int, default=4)
     parser.add_argument("--no_persistent_workers", action="store_true")
-    parser.add_argument(
-        "--dtype",
-        choices=("bfloat16", "float32"),
-        default="bfloat16",
-    )
+    parser.add_argument("--dtype", default="bfloat16")
     parser.add_argument(
         "--device", default="cuda:0" if torch.cuda.is_available() else "cpu"
     )
@@ -209,7 +205,7 @@ def parse_args(argv=None):
 
     parsed = parser.parse_args(argv)
     if parsed.epochs is None:
-        parsed.epochs = 3
+        parsed.epochs = 2
     if parsed.tokenizer_path is None:
         parsed.tokenizer_path = str(REPOSITORY_ROOT / "tokenizers" / "mindlm_tokenizer")
     if parsed.num_workers is None:
