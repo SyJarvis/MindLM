@@ -31,6 +31,7 @@ from transformers import AutoTokenizer
 from data_process.pretrain_stream import resolve_boundary_token
 from dataset import PackedPretrainDataset, StreamingPretrainDataset
 from mindlm.modeling_mindlm import MindLM
+from mindlm.config import SUPPORTED_CONFIGS
 from training_utils import (
     build_model_config,
     extract_model_state,
@@ -116,7 +117,7 @@ def parse_args(argv=None):
     )
     parser.add_argument(
         "--model_config",
-        choices=("mindlm_0.2b_gdn",),
+        choices=SUPPORTED_CONFIGS,
         default="mindlm_0.2b_gdn",
     )
     parser.add_argument(

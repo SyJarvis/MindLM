@@ -13,12 +13,13 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 
 from mindlm.modeling_mindlm import MindLM
+from mindlm.config import SUPPORTED_CONFIGS
 from training_utils import build_model_config, masked_language_model_loss
 
 
 def parse_args():
     parser = argparse.ArgumentParser(description="MindLM synthetic train-step benchmark")
-    parser.add_argument("--model_config", choices=("mindlm_0.2b_gdn",), default="mindlm_0.2b_gdn")
+    parser.add_argument("--model_config", choices=SUPPORTED_CONFIGS, default="mindlm_0.2b_gdn")
     parser.add_argument("--tokenizer_path", default=str(REPO / "tokenizers" / "mindlm_tokenizer"))
     parser.add_argument("--batch_size", type=int, default=1)
     parser.add_argument("--seq_len", type=int, default=2048)

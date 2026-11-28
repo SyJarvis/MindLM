@@ -14,6 +14,7 @@ sys.path.insert(0, str(project_root))
 
 from transformers import AutoTokenizer
 from mindlm.modeling_mindlm import MindLM, MindLMConfig
+from mindlm.config import SUPPORTED_CONFIGS
 from training_utils import build_model_config, load_model_checkpoint
 
 
@@ -114,7 +115,7 @@ if __name__ == "__main__":
     import argparse
 
     parser = argparse.ArgumentParser(description="MindLM 模型导出")
-    parser.add_argument("--config", choices=("mindlm_0.2b_gdn",), default="mindlm_0.2b_gdn",
+    parser.add_argument("--config", choices=SUPPORTED_CONFIGS, default="mindlm_0.2b_gdn",
                         help="模型配置名")
     parser.add_argument("--checkpoint", type=str, required=True,
                         help="权重文件路径 (.pth)")
