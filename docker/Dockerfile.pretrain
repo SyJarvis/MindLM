@@ -1,0 +1,28 @@
+FROM slimerl/slime@sha256:6379b872c6cc2535fb8c0e073a79bb1f41e365ca4859dd308e99ba14eb87936d
+
+ENV PIP_NO_CACHE_DIR=1 \
+    PIP_CONSTRAINT=/opt/mindlm-environment/constraints.txt \
+    PYTHONDONTWRITEBYTECODE=1 \
+    TOKENIZERS_PARALLELISM=false
+
+WORKDIR /opt/mindlm-environment
+COPY requirements-pretrain.txt verify_runtime.py ./
+
+# These serving, media and simulation packages are outside MindLM's dependency
+# closure. Include their reverse dependencies so pip check remains meaningful.
+RUN export CUDA_VISIBLE_DEVICES='' OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
+    && cp /opt/slime/constraints.txt constraints.txt \
+    && printf '\nnvidia-nccl-cu13==2.29.7\n' >> constraints.txt \
+    && python -m pip uninstall -y \
+        ai-dynamo aisimulate cosmos-guardrail datamodel-code-generator \
+        google-vizier grpcio-tools inflect moviepy nixl retinaface-py sglang \
+    && python -m pip install --no-deps --only-binary=:all: --require-hashes \
+        --index-url https://pypi.org/simple --report install-report.json \
+        --requirement requirements-pretrain.txt \
+    && python -m pip check \
+    && python verify_runtime.py > runtime-check.json \
+    && python -m pip freeze > freeze.txt
+
+ENTRYPOINT []
+WORKDIR /workspace/MindLM
+CMD ["bash"]
