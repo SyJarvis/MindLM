@@ -1,18 +1,23 @@
 """Packed and streaming pretraining: gradients, schedules, checkpoints and resume."""
 
 import contextlib
+from collections import Counter
 import copy
+from datetime import timedelta
 import io
 import json
 from pathlib import Path
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest import mock
 
 import numpy as np
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
@@ -503,6 +508,115 @@ class StreamingPretrainTrainingTest(unittest.TestCase):
             corpus.write_text(corpus.read_text() + '{"text":"123456"}\n')
             with self.assertRaisesRegex(ValueError, "resume contract mismatch"):
                 self.run_training(corpus, Path(directory) / "source", extra=["--resume_from", str(path)])
+
+
+def _distributed_training_worker(rank, directory):
+    root = Path(directory)
+    torch.set_num_threads(1)
+    dist.init_process_group("gloo", init_method=(root / "rendezvous").as_uri(),
+                            rank=rank, world_size=2, timeout=timedelta(seconds=60))
+    helper = StreamingPretrainTrainingTest()
+    corpus = root / "pretrain_t2t.jsonl"
+    original_step = torch.optim.AdamW.step
+    try:
+        runs = [("gradient", 0, None, 0, 1), ("full", 0, None, 0.2, 2)]
+        for stop in (1, 2):
+            runs.extend([(f"stop{stop}", stop, None, 0.2, 2),
+                         (f"resume{stop}", 0, f"stop{stop}", 0.2, 2)])
+        for label, limit, resume, dropout, epochs in runs:
+            seen, updates, models = [], [], []
+            cfg = small_config(dropout)
+            cfg.gradient_checkpointing = "all"
+
+            def make_model(config):
+                model = MindLM(config)
+                model.tok_embeddings.register_forward_pre_hook(
+                    lambda _, values: seen.append(values[0].detach().clone()) if model.training else None
+                )
+                models.append(model)
+                return model
+
+            def step(optimizer, *args, **kwargs):
+                model = models[-1]
+                updates.append({"model": copy.deepcopy(model.state_dict()), "micro_count": len(seen),
+                                "grads": {name: p.grad.detach().clone() for name, p in model.named_parameters()
+                                          if p.grad is not None}})
+                return original_step(optimizer, *args, **kwargs)
+
+            extra = ["--epochs", str(epochs), "--validation_max_records", "16", "--limit_updates", str(limit)]
+            if resume:
+                extra += ["--resume_from", str(root / resume / "mindlm_pretrain_mindlm_0.2b_gdn_latest.pt")]
+            with mock.patch.object(pretrain.AutoTokenizer, "from_pretrained", return_value=StreamingTokenizer()), \
+                    mock.patch.object(pretrain, "build_model_config", side_effect=lambda *_: copy.deepcopy(cfg)), \
+                    mock.patch.object(pretrain, "MindLM", side_effect=make_model), \
+                    mock.patch.object(torch.optim.AdamW, "step", new=step), \
+                    (root / f"{label}-rank{rank}.log").open("w") as log, contextlib.redirect_stdout(log):
+                pretrain.run_training(helper.args(corpus, root / label, extra))
+            torch.save({"seen": seen, "updates": updates}, root / f"{label}-rank{rank}.pt")
+            dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+class DistributedPretrainTrainingTest(unittest.TestCase):
+    def test_sharded_uneven_training_global_gradients_and_exact_resume(self):
+        with tempfile.TemporaryDirectory(prefix="mindlm-ddp-test-") as directory:
+            root = Path(directory)
+            train, heldout = [], []
+            for index in range(1000):
+                text = f"{index:06d}"
+                (heldout if document_keys(text, 1337, 30, 500000)[2] else train).append(text)
+                if len(train) >= 9 and len(heldout) >= 5:
+                    break
+            # Rank 0 receives seven training rows; rank 1 receives two and
+            # then reaches EOF early. All heldout rows belong to rank 1.
+            rows = []
+            for index in range(7):
+                rows.extend([train[index], train[7 + index] if index < 2 else heldout[index - 2]])
+            (root / "pretrain_t2t.jsonl").write_text("".join(json.dumps({"text": x}) + "\n" for x in rows))
+            context = mp.spawn(_distributed_training_worker, args=(directory,), nprocs=2, join=False)
+            deadline = time.monotonic() + 90
+            try:
+                while not context.join(timeout=1):
+                    if time.monotonic() > deadline:
+                        self.fail("distributed training did not finish within 90 seconds")
+            finally:
+                for process in context.processes:
+                    if process.is_alive():
+                        process.terminate()
+                    process.join(timeout=5)
+
+            results = [torch.load(root / f"gradient-rank{rank}.pt", weights_only=True) for rank in range(2)]
+            real_rows = [tuple(row.tolist()) for result in results for batch in result["seen"] for row in batch
+                         if bool(row.any())]
+            expected_rows = [tuple(int(ch) + 1 for ch in text) for text in train[:9]]
+            self.assertEqual(Counter(real_rows), Counter(expected_rows))
+            self.assertEqual([len(result["updates"]) for result in results], [2, 2])
+            first = [0, 0]
+            for update_index in range(2):
+                reference = MindLM(small_config()).train()
+                reference.load_state_dict(results[0]["updates"][update_index]["model"])
+                ids = []
+                for rank, result in enumerate(results):
+                    last = result["updates"][update_index]["micro_count"]
+                    ids.extend(batch for batch in result["seen"][first[rank]:last] if bool(batch.any()))
+                    first[rank] = last
+                inputs = torch.cat(ids)
+                targets = torch.cat([inputs[:, 1:], torch.full((inputs.size(0), 1), 31, dtype=torch.long)], dim=1)
+                F.cross_entropy(reference(input_ids=inputs).logits.flatten(0, 1), targets.flatten()).backward()
+                for rank, result in enumerate(results):
+                    for name, parameter in reference.named_parameters():
+                        torch.testing.assert_close(result["updates"][update_index]["grads"][name], parameter.grad,
+                                                   atol=3e-6, rtol=5e-5)
+            complete = torch.load(root / "full/mindlm_pretrain_mindlm_0.2b_gdn_latest.pt", weights_only=True)
+            self.assertEqual(complete["step"], 4)
+            state = complete["extra_state"]["pretrain"]
+            self.assertEqual(state["last_metrics"]["val_supervised_tokens"], 30)
+            self.assertEqual([s["cursor"]["next_record"] for s in state["distributed"]["rank_states"]], [7, 2])
+            for stop in (1, 2):
+                resumed = torch.load(root / f"resume{stop}/mindlm_pretrain_mindlm_0.2b_gdn_latest.pt", weights_only=True)
+                for key in ("model", "optimizer", "scaler", "epoch", "step", "epoch_complete", "extra_state"):
+                    assert_nested_equal(self, resumed[key], complete[key])
 
 
 if __name__ == "__main__":

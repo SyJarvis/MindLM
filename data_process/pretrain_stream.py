@@ -93,7 +93,7 @@ class StreamingPretrainLoader:
 
     def __init__(self, corpus_path, tokenizer, seq_len=4096, seed=1337,
                  prefix_chars=30, heldout_ppm=5000, boundary_token_id=None,
-                 window_rows=WINDOW_ROWS, sources=None):
+                 window_rows=WINDOW_ROWS, sources=None, rank=0, world_size=1):
         for name, value in (("prefix_chars", prefix_chars), ("window_rows", window_rows)):
             if type(value) is not int or value < 1:
                 raise ValueError(f"{name} must be a positive integer")
@@ -101,6 +101,10 @@ class StreamingPretrainLoader:
             raise ValueError("seed must be an integer")
         if type(heldout_ppm) is not int or not 0 < heldout_ppm < 1_000_000:
             raise ValueError("heldout_ppm must be between 1 and 999999")
+        if type(world_size) is not int or world_size < 1 or type(rank) is not int or not 0 <= rank < world_size:
+            raise ValueError("rank must be within a positive world_size")
+        self.rank = rank
+        self.world_size = world_size
         self.corpus_path = Path(corpus_path)
         self.tokenizer = tokenizer
         self.seq_len = seq_len
@@ -152,6 +156,9 @@ class StreamingPretrainLoader:
         try:
             with self.corpus_path.open("rb", buffering=1024 * 1024) as stream:
                 for line_number, raw in enumerate(stream, 1):
+                    # Partition source documents before JSON parsing and tokenization.
+                    if (line_number - 1) % self.world_size != self.rank:
+                        continue
                     self.stats["rows_read"] += 1
                     text = self._scan_row(raw, line_number)
                     if text is None:

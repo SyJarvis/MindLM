@@ -14,17 +14,20 @@ from __future__ import annotations
 
 import argparse
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import random
 import time
 
 import numpy as np
 import torch
+import torch.distributed as dist
 from torch import optim
+from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import DataLoader
 from transformers import AutoTokenizer
 
@@ -386,16 +389,20 @@ def fingerprint_tokenizer(tokenizer, path):
     }
 
 
-def capture_rng_state(device):
-    """Capture every RNG used by the trainer, including all CUDA devices."""
+def capture_rng_state(device, local_cuda_only=False):
+    """Capture the trainer RNGs, restricting CUDA to this rank when requested."""
 
     numpy_state = np.random.get_state()
-    return {
+    state = {
         "torch": torch.get_rng_state(),
-        "cuda": torch.cuda.get_rng_state_all() if device.type == "cuda" else [],
+        "cuda": ([torch.cuda.get_rng_state(device)] if local_cuda_only else torch.cuda.get_rng_state_all())
+        if device.type == "cuda" else [],
         "python": random.getstate(),
         "numpy": (numpy_state[0], numpy_state[1].tolist(), *numpy_state[2:]),
     }
+    if local_cuda_only:
+        state["local_cuda_only"] = True
+    return state
 
 
 def restore_rng_state(state, device):
@@ -403,9 +410,12 @@ def restore_rng_state(state, device):
 
     torch.set_rng_state(state["torch"])
     if device.type == "cuda":
-        if len(state["cuda"]) != torch.cuda.device_count():
-            raise ValueError("resume CUDA device count differs")
-        torch.cuda.set_rng_state_all(state["cuda"])
+        if state.get("local_cuda_only"):
+            torch.cuda.set_rng_state(state["cuda"][0], device)
+        else:
+            if len(state["cuda"]) != torch.cuda.device_count():
+                raise ValueError("resume CUDA device count differs")
+            torch.cuda.set_rng_state_all(state["cuda"])
     random.setstate(state["python"])
     numpy_state = state["numpy"]
     np.random.set_state(
@@ -487,11 +497,23 @@ def forward_loss(model, input_ids, targets, loss_mask, chunk_tokens):
     )
 
 
-def evaluate(model, loader, device, dtype, chunk_tokens):
+class ModelWithLoss(torch.nn.Module):
+    """Keep the checkpointed LM head inside DDP's forward/backward boundary."""
+
+    def __init__(self, model, chunk_tokens):
+        super().__init__()
+        self.model = model
+        self.chunk_tokens = chunk_tokens
+
+    def forward(self, input_ids, targets, loss_mask):
+        return forward_loss(self.model, input_ids, targets, loss_mask, self.chunk_tokens)
+
+
+def evaluate(model, loader, device, dtype, chunk_tokens, distributed=False):
     """Compute held-out token mean while preserving train mode, gradients, and RNG."""
 
     was_training = model.training
-    rng_state = capture_rng_state(device)
+    rng_state = capture_rng_state(device, local_cuda_only=distributed)
     loss_total, token_total = 0.0, 0
     try:
         model.eval()
@@ -511,6 +533,11 @@ def evaluate(model, loader, device, dtype, chunk_tokens):
                     raise FloatingPointError("non-finite heldout loss")
                 loss_total += value
                 token_total += supervised_tokens
+        if distributed:
+            totals = torch.tensor([loss_total, token_total], dtype=torch.float64, device=device)
+            dist.all_reduce(totals)
+            loss_total, token_total = totals.tolist()
+            token_total = int(token_total)
         if token_total == 0:
             raise ValueError("heldout dataset contains no supervised tokens")
         return {
@@ -556,6 +583,7 @@ def build_training_contract(
     tokenizer,
     plan,
     eval_batch_size,
+    world_size=1,
 ):
     """Build the contract used to validate data and math on resume."""
 
@@ -579,10 +607,15 @@ def build_training_contract(
         tokenizer, getattr(args, "boundary_token", None)
     )
     if args.data_mode == "streaming":
-        corpus_sha256 = sha256_file(train_dataset.corpus_path)
+        digest = [sha256_file(train_dataset.corpus_path) if world_size == 1 or dist.get_rank() == 0 else None]
+        if world_size > 1:
+            dist.broadcast_object_list(digest, src=0)
+        corpus_sha256 = digest[0]
         train_fingerprint = fingerprint_stream(train_dataset, corpus_sha256)
         val_fingerprint = fingerprint_stream(validation_dataset, corpus_sha256)
         contract.update(data_mode="streaming", schedule_updates=args.schedule_updates)
+        if world_size > 1:
+            contract["distributed"] = {"world_size": world_size, "partition": "source_line_modulo"}
     else:
         train_fingerprint = fingerprint_data(train_dataset)
         val_fingerprint = fingerprint_data(validation_dataset)
@@ -745,12 +778,32 @@ def batches_with_last(loader):
     yield batch, True
 
 
+def distributed_batches_with_last(loader, device):
+    """Keep every rank in the loop until all streams reach natural EOF."""
+    iterator = iter(loader)
+    current = next(iterator, None)
+    while True:
+        following = next(iterator, None) if current is not None else None
+        available = torch.tensor(
+            [current is not None, following is not None], dtype=torch.int64, device=device
+        )
+        dist.all_reduce(available)
+        if available[0].item() == 0:
+            return
+        yield current, available[1].item() == 0
+        current = following
+
+
 class PackedPretrainTrainer:
     """Own model, data, optimizer, checkpoint, and logging state for one run."""
 
     def __init__(self, args):
         self.args = args
+        self.world_size = dist.get_world_size() if dist.is_initialized() else 1
+        self.rank = dist.get_rank() if dist.is_initialized() else 0
         self.streaming = args.data_mode == "streaming"
+        if self.world_size > 1 and not self.streaming:
+            raise ValueError("distributed pretraining currently requires --data_mode streaming")
         self.train_prefix, self.validation_prefix, self.eval_batch_size = validate_args(args)
         self.output_dir = Path(args.output_dir)
         if not args.resume_from and any(
@@ -792,10 +845,13 @@ class PackedPretrainTrainer:
                 "prefix_chars": args.prefix_chars,
                 "window_rows": args.shuffle_window,
                 "boundary_token": self.boundary_token,
+                "rank": self.rank,
+                "world_size": self.world_size,
             }
             self.train_dataset = StreamingPretrainDataset(split="train", **stream_kwargs)
             self.validation_dataset = StreamingPretrainDataset(
-                split="heldout", max_records=args.validation_max_records, **stream_kwargs
+                split="heldout", max_records=math.ceil(args.validation_max_records / self.world_size),
+                **stream_kwargs
             )
             self.train_size = None
             self.batch_sampler = None
@@ -830,6 +886,7 @@ class PackedPretrainTrainer:
             self.tokenizer,
             self.plan,
             self.eval_batch_size,
+            self.world_size,
         )
 
         self.cursor = TrainingCursor()
@@ -840,6 +897,19 @@ class PackedPretrainTrainer:
         checkpoint_metadata = None
         if args.resume_from:
             checkpoint_metadata, self.resume_state = _load_resume_state(args.resume_from)
+            distributed_state = self.resume_state.get("distributed")
+            if self.world_size > 1:
+                if not isinstance(distributed_state, dict) or distributed_state.get("world_size") != self.world_size:
+                    raise ValueError("distributed resume requires the same world_size")
+                rank_states = distributed_state.get("rank_states", [])
+                if len(rank_states) != self.world_size:
+                    raise ValueError("distributed checkpoint is missing per-rank state")
+                self.resume_state = dict(self.resume_state)
+                rank_state = rank_states[self.rank]
+                self.resume_state.update(rank_state["cursor"])
+                self.resume_state["rng"] = rank_state["rng"]
+            elif distributed_state is not None:
+                raise ValueError("distributed checkpoints require their original world_size")
             if _resume_config_signature(checkpoint_metadata.get("config", {})) != _resume_config_signature(
                 self.resume_state.get("contract", {}).get("config", {})
             ):
@@ -881,6 +951,14 @@ class PackedPretrainTrainer:
             self.device.type == "cuda",
         )
         self.scaler = torch.amp.GradScaler(self.device.type, enabled=False)
+        self.loss_model = ModelWithLoss(self.model, args.loss_chunk_tokens)
+        if self.world_size > 1:
+            self.loss_model = DistributedDataParallel(
+                self.loss_model,
+                device_ids=[self.device.index] if self.device.type == "cuda" else None,
+                broadcast_buffers=False,
+            )
+            seed_everything(args.seed + self.rank, self.device)
         if checkpoint_metadata is not None:
             self.optimizer.load_state_dict(checkpoint_metadata["optimizer"])
             self.scaler.load_state_dict(checkpoint_metadata["scaler"])
@@ -903,7 +981,7 @@ class PackedPretrainTrainer:
             restore_rng_state(self.resume_state["rng"], self.device)
 
     def _init_wandb(self):
-        if not self.args.use_wandb:
+        if not self.args.use_wandb or self.rank != 0:
             return None
         import wandb as wandb_module
 
@@ -928,6 +1006,13 @@ class PackedPretrainTrainer:
                 for key, value in self.last_metrics.items()
                 if key not in {"tokens_per_second", "peak_allocated_gib", "peak_reserved_gib"}
             }
+        rng = capture_rng_state(self.device, local_cuda_only=self.world_size > 1)
+        rank_states = None
+        if self.world_size > 1:
+            rank_states = [None] * self.world_size if self.rank == 0 else None
+            dist.gather_object({"cursor": asdict(self.cursor), "rng": rng}, rank_states, dst=0)
+            if self.rank != 0:
+                return
         state = {
             "version": CHECKPOINT_STATE_VERSION,
             "epoch": self.cursor.epoch,
@@ -941,8 +1026,10 @@ class PackedPretrainTrainer:
                 "learning_rate": self.current_learning_rate,
             },
             "last_metrics": checkpoint_metrics,
-            "rng": capture_rng_state(self.device),
+            "rng": rng,
         }
+        if self.world_size > 1:
+            state["distributed"] = {"world_size": self.world_size, "rank_states": rank_states}
         save_training_checkpoint(
             path,
             self.model,
@@ -963,12 +1050,15 @@ class PackedPretrainTrainer:
         )
 
     def _print_run_summary(self):
+        if self.rank != 0:
+            return
         print(
             f"Pretrain config={self.args.model_config} "
             f"params={sum(p.numel() for p in self.model.parameters())} "
             f"data_mode={self.args.data_mode} "
+            f"world_size={self.world_size} "
             f"train_sequences={self.train_size if self.train_size is not None else 'unknown'} "
-            f"val_sequences={('at_most_' + str(self.args.validation_max_records)) if self.streaming else len(self.validation_dataset)} "
+            f"val_sequences={('at_most_' + str(self.validation_dataset.max_records * self.world_size)) if self.streaming else len(self.validation_dataset)} "
             f"batches_per_epoch={self.plan.batches_per_epoch} "
             f"updates_per_epoch={self.plan.updates_per_epoch} "
             f"total_updates={self.plan.total_updates} "
@@ -982,9 +1072,15 @@ class PackedPretrainTrainer:
 
     def _optimizer_update(self, token_count):
         self.scaler.unscale_(self.optimizer)
+        if self.world_size > 1:
+            total = torch.tensor(token_count, dtype=torch.int64, device=self.device)
+            dist.all_reduce(total)
+            token_count = total.item()
+        if token_count <= 0:
+            raise ValueError("optimizer update has no supervised tokens")
         for parameter in self.model.parameters():
             if parameter.grad is not None:
-                parameter.grad.div_(token_count)
+                parameter.grad.mul_(self.world_size / token_count)
         grad_norm = torch.nn.utils.clip_grad_norm_(
             self.model.parameters(), self.args.grad_clip, error_if_nonfinite=True
         )
@@ -1004,6 +1100,11 @@ class PackedPretrainTrainer:
         return float(grad_norm), lr
 
     def _metrics(self, loss_sum, token_count, padded_token_count, grad_norm, lr, epoch, elapsed):
+        if self.world_size > 1:
+            totals = torch.tensor([loss_sum, token_count, padded_token_count], dtype=torch.float64, device=self.device)
+            dist.all_reduce(totals)
+            loss_sum, token_count, padded_token_count = totals.tolist()
+            token_count, padded_token_count = int(token_count), int(padded_token_count)
         metrics = {
             "loss": loss_sum / token_count,
             "grad_norm": grad_norm,
@@ -1053,18 +1154,24 @@ class PackedPretrainTrainer:
             window_start = time.monotonic()
 
             had_batch = False
-            for batch, is_epoch_end in batches_with_last(self.train_loader):
+            batches = (distributed_batches_with_last(self.train_loader, self.device)
+                       if self.world_size > 1 else batches_with_last(self.train_loader))
+            for batch, is_epoch_end in batches:
                 had_batch = True
-                input_ids, targets, loss_mask = batch
-                records_consumed += input_ids.size(0)
+                if batch is None:
+                    # Empty ranks still participate in DDP without adding data or loss.
+                    input_ids = targets = torch.zeros((1, 1), dtype=torch.int64)
+                    loss_mask = torch.zeros((1, 1), dtype=torch.uint8)
+                else:
+                    input_ids, targets, loss_mask = batch
+                    records_consumed += input_ids.size(0)
                 batch_number = math.ceil(records_consumed / self.args.batch_size)
                 batch_tokens = int(loss_mask.sum().item())
-                if batch_tokens == 0:
+                if batch_tokens == 0 and batch is not None:
                     raise ValueError("training batch has no supervised tokens")
-                padded_tokens += input_ids.numel()
+                padded_tokens += input_ids.numel() if batch is not None else 0
                 with autocast_context(self.device, self.args.dtype):
-                    loss_sum = forward_loss(
-                        self.model,
+                    loss_sum = self.loss_model(
                         input_ids.to(
                             self.device, non_blocking=self.device.type == "cuda"
                         ),
@@ -1074,7 +1181,6 @@ class PackedPretrainTrainer:
                         loss_mask.to(
                             self.device, non_blocking=self.device.type == "cuda"
                         ),
-                        self.args.loss_chunk_tokens,
                     )
                 value = loss_sum.detach().item()
                 if not math.isfinite(value):
@@ -1112,7 +1218,12 @@ class PackedPretrainTrainer:
                     time.monotonic() - window_start,
                 )
                 if self.streaming and epoch_complete:
-                    metrics["train_discarded_tail_tokens"] = self.train_dataset.stats["discarded_tail_tokens"]
+                    tail = self.train_dataset.stats["discarded_tail_tokens"]
+                    if self.world_size > 1:
+                        total_tail = torch.tensor(tail, dtype=torch.int64, device=self.device)
+                        dist.all_reduce(total_tail)
+                        tail = total_tail.item()
+                    metrics["train_discarded_tail_tokens"] = tail
                 eval_due = epoch_complete or stopped or (
                     self.args.eval_interval
                     and self.cursor.global_update % self.args.eval_interval == 0
@@ -1125,14 +1236,16 @@ class PackedPretrainTrainer:
                             self.device,
                             self.args.dtype,
                             self.args.loss_chunk_tokens,
+                            distributed=self.world_size > 1,
                         )
                     )
                 self.last_metrics = metrics
                 if self.cursor.global_update % self.args.log_interval == 0 or eval_due:
-                    print(
-                        "PRETRAIN_METRICS " + json.dumps(metrics, sort_keys=True),
-                        flush=True,
-                    )
+                    if self.rank == 0:
+                        print(
+                            "PRETRAIN_METRICS " + json.dumps(metrics, sort_keys=True),
+                            flush=True,
+                        )
                     if self.wandb is not None:
                         self.wandb.log(metrics, step=self.cursor.global_update)
                     if self.device.type == "cuda":
@@ -1159,6 +1272,8 @@ class PackedPretrainTrainer:
                 break
 
         self.save_progress()
+        if self.rank != 0:
+            return
         epochs_complete = self.cursor.epoch_complete and self.cursor.epoch == self.args.epochs - 1
         status = "complete" if epochs_complete else "paused"
         print(
@@ -1179,8 +1294,20 @@ class PackedPretrainTrainer:
 
 def run_training(args):
     """Build a trainer and execute one complete or bounded run."""
-
-    PackedPretrainTrainer(args).train()
+    owns_group = int(os.environ.get("WORLD_SIZE", "1")) > 1 and not dist.is_initialized()
+    if owns_group:
+        if args.data_mode != "streaming":
+            raise ValueError("distributed pretraining currently requires --data_mode streaming")
+        if torch.device(args.device).type == "cuda":
+            local_rank = int(os.environ["LOCAL_RANK"])
+            torch.cuda.set_device(local_rank)
+            args.device = f"cuda:{local_rank}"
+        dist.init_process_group(backend="nccl" if torch.device(args.device).type == "cuda" else "gloo")
+    try:
+        PackedPretrainTrainer(args).train()
+    finally:
+        if owns_group:
+            dist.destroy_process_group()
 
 
 def main():

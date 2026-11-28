@@ -114,7 +114,7 @@ class StreamingPretrainDataset(IterableDataset):
 
     def __init__(self, corpus_path, tokenizer, max_length, split, seed=1337,
                  heldout_ppm=5000, prefix_chars=30, window_rows=1024,
-                 boundary_token=None, max_records=None):
+                 boundary_token=None, max_records=None, rank=0, world_size=1):
         super().__init__()
         from data_process.pretrain_stream import StreamingPretrainLoader, resolve_boundary_token
 
@@ -133,11 +133,14 @@ class StreamingPretrainDataset(IterableDataset):
         self.prefix_chars = prefix_chars
         self.window_rows = window_rows
         self.max_records = max_records
+        self.rank = rank
+        self.world_size = world_size
         self.boundary_token, boundary_id = resolve_boundary_token(tokenizer, boundary_token)
         # Validate all packing parameters without reading or tokenizing rows.
         StreamingPretrainLoader(self.corpus_path, tokenizer, seq_len=max_length,
                                 seed=seed, prefix_chars=prefix_chars, heldout_ppm=heldout_ppm,
-                                boundary_token_id=boundary_id, window_rows=window_rows)
+                                boundary_token_id=boundary_id, window_rows=window_rows,
+                                rank=rank, world_size=world_size)
         self.metadata = {
             "format": PackedPretrainDataset.FORMAT,
             "sequence_length": max_length,
@@ -166,6 +169,7 @@ class StreamingPretrainDataset(IterableDataset):
             self.corpus_path, self.tokenizer, seq_len=self.max_length, seed=self.seed,
             prefix_chars=self.prefix_chars, heldout_ppm=self.heldout_ppm,
             boundary_token_id=self.metadata["boundary_token_id"], window_rows=self.window_rows,
+            rank=self.rank, world_size=self.world_size,
         )
         self.stats = loader.stats
         records = loader.stream(self.split, max_records=self.max_records)
