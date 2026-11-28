@@ -1,9 +1,8 @@
 """Render an SFT messages-CSV into packed token bins for grouped SFT training.
 
 Rows may carry a ``tools`` column (JSON array of OpenAI-style function schemas).
-The MindLM template renders ``<s>assistant`` headers and ``</s>`` turn ends.
-It omits tool schemas, counted in ``tools_unrendered``; XML in assistant
-message content is still supervised.
+The MindLM template retains tool schemas, assistant calls and tool results.
+Only assistant bodies and their ``</s>`` turn ends are supervised.
 """
 import argparse
 import csv
@@ -12,45 +11,10 @@ import struct
 from pathlib import Path
 
 from transformers import AutoTokenizer
+from data_process.sft_stream import (ASSISTANT_HEADER, TURN_END, ToolsParseError, UnknownToolCallError,
+                                     encode_sft_record, parse_tools, prepare_messages, render_row)
 
 REPO = str(Path(__file__).resolve().parents[1])
-
-ASSISTANT_HEADER = "<s>assistant\n"
-TURN_END = "</s>"
-
-
-def render_row(tok, messages):
-    """Return the MindLM chat-template text and token IDs for one row."""
-    text = tok.apply_chat_template(
-        messages, tokenize=False, add_generation_prompt=False,
-    )
-    if not isinstance(text, str):
-        text = "".join(block.get("text", "") if isinstance(block, dict) else str(block) for block in text)
-    ids = tok(text, add_special_tokens=False).input_ids
-    return text, ids
-
-
-class ToolsParseError(ValueError):
-    """A non-empty CSV tools cell is not a valid non-empty schema list."""
-
-
-def parse_tools(raw):
-    """Decode the CSV ``tools`` cell into a non-empty schema list or None.
-
-    Only an empty or whitespace-only cell means "no tools". Any other invalid
-    value raises ``ToolsParseError`` so callers cannot silently render it as a
-    tools-free row.
-    """
-    if not raw or not str(raw).strip():
-        return None
-    try:
-        value = json.loads(raw)
-    except (json.JSONDecodeError, TypeError) as exc:
-        raise ToolsParseError("tools must be valid JSON") from exc
-    if not isinstance(value, list) or not value:
-        raise ToolsParseError("tools must decode to a non-empty list")
-    return value
-
 
 def assistant_sup_intervals(ids, assistant_ids, turn_end_ids, keep):
     """Supervised intervals in Y=ids[1:] coordinates.
@@ -104,11 +68,8 @@ def main(argv=None):
         )
     stats = {"total": 0, "errors": 0, "over_long": 0, "tokens": 0, "answer_tokens": 0,
              "rows_with_tools": 0, "tools_parse_errors": 0,
-             "tools_unrendered": 0, "template_style": "mindlm"}
+             "tools_rendered": 0, "undefined_tool_call_rows": 0, "template_style": "mindlm"}
     lengths = []
-
-    assistant_ids = header_ids
-    turn_end_ids = tok(TURN_END, add_special_tokens=False).input_ids
 
     out = open(args.bin, "wb")
     meta = open(args.meta, "w", encoding="utf-8")
@@ -123,12 +84,18 @@ def main(argv=None):
             except ToolsParseError:
                 stats["tools_parse_errors"] += 1
                 continue
-            if tools:
-                stats["rows_with_tools"] += 1
-                stats["tools_unrendered"] += 1
             try:
                 messages = json.loads(row["messages"])
-                _, ids = render_row(tok, messages)
+                messages, tools = prepare_messages(messages, tools)
+                if tools:
+                    stats["rows_with_tools"] += 1
+                ids, sup = encode_sft_record(tok, messages, tools)
+            except ToolsParseError:
+                stats["tools_parse_errors"] += 1
+                continue
+            except UnknownToolCallError:
+                stats["undefined_tool_call_rows"] += 1
+                continue
             except Exception:
                 stats["errors"] += 1
                 continue
@@ -136,10 +103,8 @@ def main(argv=None):
                 stats["over_long"] += 1
                 continue
             keep = len(ids)
-            sup = assistant_sup_intervals(ids, assistant_ids, turn_end_ids, keep)
-            if not sup:
-                stats["errors"] += 1
-                continue
+            if tools:
+                stats["tools_rendered"] += 1
             out.write(struct.pack(f"<{keep}I", *ids[:keep]))
             meta.write(json.dumps({
                 "off": stats["tokens"],
