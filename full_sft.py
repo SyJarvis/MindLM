@@ -20,16 +20,21 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import time
 from pathlib import Path
 
 import numpy as np
 import torch
+import torch.distributed as dist
 from torch import optim
+from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import DataLoader, Dataset
 
 from mindlm.modeling_mindlm import MindLM
 from training_utils import build_model_config, cosine_learning_rate, load_model_checkpoint, masked_lm_head_loss, save_training_checkpoint
+from pretrain import (batches_with_last, capture_rng_state, distributed_batches_with_last,
+                      evaluate, fingerprint_tokenizer, restore_rng_state, seed_everything, sha256_file)
 
 REPOSITORY_ROOT = Path(__file__).resolve().parent
 
@@ -150,8 +155,16 @@ def collate_variable(batch):
     return X, Y, M
 
 
-def parse_args():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description="Grouped-batch MindLM SFT")
+    parser.add_argument("--data_mode", choices=("packed", "streaming"), default="packed")
+    parser.add_argument("--data_path", help="Messages JSONL or CSV for online tokenization")
+    parser.add_argument("--schedule_updates", type=int, help="LR schedule budget; streaming epochs end at EOF")
+    parser.add_argument("--shuffle_window", type=int, default=1024)
+    parser.add_argument("--heldout_ppm", type=int, default=5000, help="Heldout fraction per million; 0 disables validation")
+    parser.add_argument("--validation_max_records", type=int, default=128)
+    parser.add_argument("--eval_batch_size", type=int, default=4)
+    parser.add_argument("--eval_interval", type=int, default=500)
     parser.add_argument("--bin", default="data/sft_tokens_4096.bin")
     parser.add_argument("--meta", default="data/sft_tokens_4096.rows.jsonl")
     parser.add_argument("--tokenizer_path", default=str(REPOSITORY_ROOT / "tokenizers" / "mindlm_tokenizer"))
@@ -159,7 +172,7 @@ def parse_args():
     parser.add_argument("--out_dir", default="out")
     parser.add_argument("--resume_from", required=True)
     parser.add_argument("--resume_weights_only", action="store_true")
-    parser.add_argument("--batch_size", type=int, default=None, help="deprecated and ignored; use --max_batch_count")
+    parser.add_argument("--batch_size", type=int, default=None, help="Online records per micro-batch (default 4); ignored for packed data")
     parser.add_argument("--accumulation_steps", type=int, default=4)
     parser.add_argument("--mega_batch", type=int, default=512, help="sequences grouped per length-sorting pool")
     parser.add_argument("--token_budget", type=int, default=8192, help="max padded input tokens per micro-batch: B * (max(n) - 1)")
@@ -174,14 +187,16 @@ def parse_args():
     parser.add_argument("--weight_decay", type=float, default=0.1)
     parser.add_argument("--dtype", choices=("float16", "bfloat16"), default="bfloat16")
     parser.add_argument("--device", default="cuda:0" if torch.cuda.is_available() else "cpu")
-    parser.add_argument("--num_workers", type=int, default=4)
+    parser.add_argument("--num_workers", type=int, default=None)
     parser.add_argument("--log_interval", type=int, default=20)
     parser.add_argument("--save_interval", type=int, default=1000, help="optimizer steps between checkpoints; 0 disables")
     parser.add_argument("--limit_steps", type=int, default=0, help="stop at absolute optimizer update N without changing the LR schedule (0 = full epochs)")
     parser.add_argument("--use_wandb", action="store_true")
     parser.add_argument("--wandb_project", default="MindLM-SFT")
     parser.add_argument("--wandb_run_name", default=None)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.num_workers is None:
+        args.num_workers = 0 if args.data_mode == "streaming" else 4
     for name in ("token_budget", "mega_batch", "max_batch_count", "accumulation_steps", "loss_chunk_tokens", "epochs", "log_interval"):
         if getattr(args, name) < 1:
             parser.error(f"--{name} must be positive")
@@ -189,7 +204,17 @@ def parse_args():
         parser.error("worker count, warmup, save interval and step limit cannot be negative")
     if args.learning_rate <= 0 or args.grad_clip <= 0 or args.weight_decay < 0:
         parser.error("learning rate and grad clip must be positive; weight decay cannot be negative")
-    if args.batch_size is not None:
+    if args.data_mode == "streaming":
+        if not args.data_path or args.schedule_updates is None or args.schedule_updates < 1:
+            parser.error("streaming requires --data_path and positive --schedule_updates")
+        args.batch_size = 4 if args.batch_size is None else args.batch_size
+        if min(args.batch_size, args.shuffle_window, args.validation_max_records, args.eval_batch_size) < 1:
+            parser.error("streaming batch/window/validation sizes must be positive")
+        if not 0 <= args.heldout_ppm < 1_000_000 or args.eval_interval < 0:
+            parser.error("invalid heldout fraction or evaluation interval")
+        if args.num_workers != 0:
+            parser.error("online SFT requires --num_workers 0 for deterministic sharding and resume")
+    elif args.batch_size is not None:
         log("Warning: --batch_size is deprecated and ignored; use --max_batch_count to cap sequences.")
     return args
 
@@ -206,8 +231,272 @@ def grouped_forward_loss(model, input_ids, targets, loss_mask, chunk_tokens=256,
     return masked_lm_head_loss(model.output, h, targets, loss_mask, chunk_tokens, reduction=reduction)
 
 
+class SFTLossModule(torch.nn.Module):
+    """Include the checkpointed head and masked loss inside DDP's forward."""
+
+    def __init__(self, model, chunk_tokens):
+        super().__init__()
+        self.model = model
+        self.chunk_tokens = chunk_tokens
+
+    def forward(self, input_ids, targets, loss_mask):
+        return grouped_forward_loss(self.model, input_ids, targets, loss_mask, self.chunk_tokens)
+
+
+def run_streaming(args):
+    """Run online SFT on one device or a torchrun process group."""
+    owns_group = int(os.environ.get("WORLD_SIZE", "1")) > 1 and not dist.is_initialized()
+    if owns_group:
+        if torch.device(args.device).type == "cuda":
+            local_rank = int(os.environ["LOCAL_RANK"])
+            torch.cuda.set_device(local_rank)
+            args.device = f"cuda:{local_rank}"
+        dist.init_process_group("nccl" if torch.device(args.device).type == "cuda" else "gloo")
+    try:
+        _train_streaming(args)
+    finally:
+        if owns_group:
+            dist.destroy_process_group()
+
+
+def _train_streaming(args):
+    from transformers import AutoTokenizer
+    from data_process.sft_stream import RENDERER_VERSION, StreamingSFTDataset
+
+    world = dist.get_world_size() if dist.is_initialized() else 1
+    rank = dist.get_rank() if dist.is_initialized() else 0
+    device = torch.device(args.device)
+    if device.type != "cuda" and args.dtype == "float16":
+        raise ValueError("CPU training requires --dtype bfloat16")
+    output = Path(args.out_dir)
+    if args.resume_weights_only and any(output.glob("mindlm_sft_*.pt")):
+        raise ValueError("weights-only SFT requires an output directory without SFT checkpoints")
+    seed_everything(args.seed, device)
+    tokenizer = AutoTokenizer.from_pretrained(args.tokenizer_path, local_files_only=True)
+    config = build_model_config(args.model_config, tokenizer)
+    if args.gradient_checkpointing is not None:
+        config.gradient_checkpointing = args.gradient_checkpointing
+    model = MindLM(config)
+    metadata = load_model_checkpoint(model, args.resume_from, "cpu")
+    if metadata.get("training_stage") not in ("pretrain", "sft"):
+        raise ValueError("SFT requires a pretrain or SFT checkpoint")
+    config_keys = ("dim", "n_layers", "n_heads", "n_kv_heads", "linear_attn_heads", "vocab_size",
+                   "max_seq_len", "dropout", "norm_eps", "hidden_dim", "multiple_of", "layer_types",
+                   "conv_kernel_size", "linear_attn_chunk_size")
+    signature = {key: getattr(config, key) for key in config_keys}
+    differences = {key: (metadata.get("config", {})[key], value) for key, value in signature.items()
+                   if key in metadata.get("config", {}) and metadata["config"][key] != value}
+    if differences:
+        raise ValueError(f"checkpoint model config mismatch: {differences}")
+    metadata.pop("model", None)
+    digest = [sha256_file(args.data_path) if rank == 0 else None]
+    if world > 1:
+        dist.broadcast_object_list(digest, src=0)
+    contract = {key: getattr(args, key) for key in (
+        "batch_size", "accumulation_steps", "epochs", "learning_rate", "warmup_iters", "grad_clip",
+        "weight_decay", "dtype", "seed", "loss_chunk_tokens", "schedule_updates", "shuffle_window",
+        "heldout_ppm", "validation_max_records", "eval_batch_size",
+    )}
+    contract.update(model_config=signature, gradient_checkpointing=config.gradient_checkpointing,
+                    tokenizer=fingerprint_tokenizer(tokenizer, args.tokenizer_path),
+                    data_sha256=digest[0], world_size=world, partition="source_row_modulo",
+                    renderer_version=RENDERER_VERSION, device_type=device.type)
+    stream_kwargs = dict(data_path=args.data_path, tokenizer=tokenizer, max_length=config.max_seq_len,
+                         rank=rank, world_size=world, seed=args.seed, window_rows=args.shuffle_window,
+                         heldout_ppm=args.heldout_ppm)
+    dataset = StreamingSFTDataset(split="train", **stream_kwargs)
+    loader = DataLoader(dataset, batch_size=args.batch_size, collate_fn=collate_variable,
+                        num_workers=0, pin_memory=device.type == "cuda",
+                        generator=torch.Generator().manual_seed(args.seed))
+    validation_loader = None
+    if args.heldout_ppm:
+        validation = StreamingSFTDataset(split="heldout", max_records=math.ceil(args.validation_max_records / world),
+                                        **stream_kwargs)
+        validation.set_epoch(0)
+        validation_loader = DataLoader(validation, batch_size=args.eval_batch_size, collate_fn=collate_variable,
+                                       num_workers=0, pin_memory=device.type == "cuda",
+                                       generator=torch.Generator().manual_seed(args.seed))
+    cursor = {"epoch": 0, "next_record": 0, "global_update": 0, "epoch_complete": False}
+    state = None if args.resume_weights_only else metadata.get("extra_state", {}).get("streaming_sft")
+    if not args.resume_weights_only:
+        if metadata.get("training_stage") != "sft" or not isinstance(state, dict):
+            raise ValueError("full online resume requires an online SFT checkpoint; use --resume_weights_only")
+        if state.get("version") != 1 or state.get("contract") != contract:
+            raise ValueError("online SFT resume contract mismatch")
+        ranks = state.get("rank_states", [])
+        if len(ranks) != world:
+            raise ValueError("online SFT checkpoint is missing per-rank state")
+        cursor = dict(ranks[rank]["cursor"])
+        if (any(type(cursor.get(key)) is not int or cursor[key] < 0
+                for key in ("epoch", "next_record", "global_update")) or
+                cursor["epoch"] >= args.epochs or type(cursor.get("epoch_complete")) is not bool or
+                cursor["global_update"] != metadata.get("step") or cursor["epoch"] != metadata.get("epoch") or
+                cursor["epoch_complete"] != metadata.get("epoch_complete")):
+            raise ValueError("invalid online SFT resume cursor")
+        if not cursor["epoch_complete"] and cursor["next_record"] % args.batch_size:
+            dataset.set_epoch(cursor["epoch"])
+            dataset.set_start_record(cursor["next_record"])
+            if next(iter(dataset), None) is not None:
+                raise ValueError("online SFT cursor splits an unconsumed micro-batch")
+    if args.limit_steps and args.limit_steps <= cursor["global_update"]:
+        raise ValueError("--limit_steps must exceed the checkpoint's global_update")
+    model.to(device)
+    optimizer = optim.AdamW(model.parameters(), lr=args.learning_rate, weight_decay=args.weight_decay,
+                            fused=device.type == "cuda")
+    scaler = torch.amp.GradScaler(device.type, enabled=device.type == "cuda" and args.dtype == "float16")
+    loss_model = SFTLossModule(model, args.loss_chunk_tokens)
+    if world > 1:
+        loss_model = DistributedDataParallel(loss_model, device_ids=[device.index] if device.type == "cuda" else None,
+                                            broadcast_buffers=False)
+        seed_everything(args.seed + rank, device)
+    if state is not None:
+        optimizer.load_state_dict(metadata["optimizer"])
+        scaler.load_state_dict(metadata["scaler"])
+    wandb = None
+    wandb_id = metadata.get("wandb_run_id") if state is not None else None
+    if args.use_wandb and rank == 0:
+        import wandb as wandb_module
+        wandb = wandb_module.init(project=args.wandb_project, name=args.wandb_run_name, id=wandb_id,
+                                 resume="must" if wandb_id else "never", config=vars(args))
+        wandb_id = wandb.id
+    if state is not None:
+        restore_rng_state(state["rank_states"][rank]["rng"], device)
+    del metadata, state
+    output.mkdir(parents=True, exist_ok=True)
+
+    def save_progress(path=None):
+        local = {"cursor": dict(cursor), "rng": capture_rng_state(device, local_cuda_only=world > 1)}
+        rank_states = [None] * world if rank == 0 else None
+        if world > 1:
+            dist.gather_object(local, rank_states, dst=0)
+        else:
+            rank_states[0] = local
+        if rank == 0:
+            path = path or output / "mindlm_sft_streaming_latest.pt"
+            save_training_checkpoint(path, model, optimizer, scaler, config, cursor["epoch"],
+                                     cursor["global_update"], cursor["epoch_complete"], training_stage="sft",
+                                     wandb_run_id=wandb_id, extra_state={"streaming_sft": {
+                                         "version": 1, "contract": contract, "rank_states": rank_states,
+                                     }})
+            log(f"Saved checkpoint: {path} update={cursor['global_update']}")
+
+    if rank == 0:
+        log(f"Streaming SFT: params={sum(p.numel() for p in model.parameters())} world_size={world} "
+            f"schedule_updates={args.schedule_updates} start_update={cursor['global_update']}")
+        log("SFT_CONTRACT " + json.dumps(contract, sort_keys=True))
+    model.train()
+    optimizer.zero_grad(set_to_none=True)
+    stopped = False
+    for epoch in range(cursor["epoch"], args.epochs):
+        dataset.set_epoch(epoch)
+        if epoch == cursor["epoch"] and cursor["epoch_complete"]:
+            dataset.set_start_record(cursor["next_record"])
+            if next(iter(dataset), None) is not None:
+                raise ValueError("completed online SFT checkpoint has unread records")
+            continue
+        start_record = cursor["next_record"] if epoch == cursor["epoch"] else 0
+        dataset.set_start_record(start_record)
+        cursor.update(epoch=epoch, next_record=start_record, epoch_complete=False)
+        pending = token_count = padded_count = 0
+        loss_total = 0.0
+        started = time.monotonic()
+        had_batch = False
+        batches = distributed_batches_with_last(loader, device) if world > 1 else batches_with_last(loader)
+        for batch, epoch_complete in batches:
+            had_batch = True
+            if batch is None:
+                input_ids = targets = torch.zeros((1, 1), dtype=torch.int64)
+                mask = torch.zeros((1, 1), dtype=torch.int64)
+            else:
+                input_ids, targets, mask = batch
+                cursor["next_record"] += input_ids.size(0)
+                padded_count += input_ids.numel()
+            tokens = int(mask.sum().item())
+            if batch is not None and tokens <= 0:
+                raise ValueError("online SFT batch has no supervised tokens")
+            with torch.autocast(device_type=device.type, dtype=getattr(torch, args.dtype)):
+                loss_sum = loss_model(input_ids.to(device), targets.to(device), mask.to(device))
+            value = loss_sum.detach().item()
+            if not math.isfinite(value):
+                raise FloatingPointError("non-finite online SFT loss")
+            scaler.scale(loss_sum).backward()
+            loss_total += value
+            token_count += tokens
+            pending += 1
+            del loss_sum, input_ids, targets, mask
+            if pending < args.accumulation_steps and not epoch_complete:
+                continue
+            totals = torch.tensor([loss_total, token_count, padded_count], dtype=torch.float64, device=device)
+            if world > 1:
+                dist.all_reduce(totals)
+            global_loss, global_tokens, global_padded = totals.tolist()
+            if global_tokens <= 0:
+                raise ValueError("optimizer update has no supervised tokens")
+            scaler.unscale_(optimizer)
+            for parameter in model.parameters():
+                if parameter.grad is not None:
+                    parameter.grad.mul_(world / global_tokens)
+            grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip, error_if_nonfinite=True)
+            lr = get_lr(cursor["global_update"], args.schedule_updates, args.warmup_iters, args.learning_rate)
+            for group in optimizer.param_groups:
+                group["lr"] = lr
+            scaler.step(optimizer)
+            scaler.update()
+            optimizer.zero_grad(set_to_none=True)
+            cursor["global_update"] += 1
+            cursor["epoch_complete"] = epoch_complete
+            stopped = bool(args.limit_steps and cursor["global_update"] >= args.limit_steps)
+            metrics = {"epoch": epoch + 1, "update": cursor["global_update"], "loss": global_loss / global_tokens,
+                       "lr": lr, "grad_norm": float(grad_norm), "supervised_tokens": int(global_tokens),
+                       "padded_tokens": int(global_padded),
+                       "supervised_tokens_per_second": global_tokens / max(time.monotonic() - started, 1e-9)}
+            eval_due = epoch_complete or stopped or (args.eval_interval and cursor["global_update"] % args.eval_interval == 0)
+            if validation_loader is not None and eval_due:
+                metrics.update(evaluate(model, validation_loader, device, args.dtype, args.loss_chunk_tokens,
+                                        distributed=world > 1))
+            if rank == 0 and (eval_due or cursor["global_update"] % args.log_interval == 0):
+                log("SFT_METRICS " + json.dumps(metrics, sort_keys=True))
+                if wandb is not None:
+                    wandb.log(metrics, step=cursor["global_update"])
+            if epoch_complete or stopped:
+                local_stats = dict(getattr(dataset, "stats", {}))
+                summaries = [None] * world
+                if world > 1:
+                    dist.all_gather_object(summaries, local_stats)
+                else:
+                    summaries[0] = local_stats
+                if rank == 0:
+                    totals = {key: sum(item.get(key, 0) for item in summaries)
+                              for key in sorted({key for item in summaries for key in item})}
+                    log("SFT_DATA_STATS " + json.dumps({"epoch": epoch + 1, "epoch_complete": epoch_complete,
+                                                      **totals}, sort_keys=True))
+            if epoch_complete or (args.save_interval and cursor["global_update"] % args.save_interval == 0):
+                save_progress()
+            if epoch_complete:
+                save_progress(output / f"mindlm_sft_streaming_epoch{epoch}.pt")
+            pending = token_count = padded_count = 0
+            loss_total = 0.0
+            started = time.monotonic()
+            if stopped:
+                break
+        if not had_batch:
+            raise ValueError("online SFT stream has no records remaining at the saved cursor")
+        if stopped:
+            break
+    save_progress()
+    if rank == 0:
+        status = "complete" if cursor["epoch_complete"] and cursor["epoch"] == args.epochs - 1 else "paused"
+        log(f"Streaming SFT {status}: updates={cursor['global_update']}, schedule_updates={args.schedule_updates}")
+        if wandb is not None:
+            wandb.finish()
+
+
 def main():
     args = parse_args()
+    if args.data_mode == "streaming":
+        return run_streaming(args)
+    if int(os.environ.get("WORLD_SIZE", "1")) > 1 or (dist.is_initialized() and dist.get_world_size() > 1):
+        raise ValueError("distributed SFT requires --data_mode streaming")
     device = torch.device(args.device)
     is_cuda = device.type == "cuda"
     dtype = torch.bfloat16 if args.dtype == "bfloat16" else torch.float16
