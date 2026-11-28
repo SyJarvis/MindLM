@@ -9,7 +9,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from eval.eval_common import (add_generation_arguments, add_model_arguments, generate_text,
                               load_model, parse_prompts, render_chat, write_json)
 
-QUESTIONS = ("你好，你是谁？", "请介绍一下人工智能。", "如何学习编程？", "太阳系有几大行星？")
+QUESTIONS = (
+    "你好",
+    "解释什么是机器学习",
+    "什么是大语言模型",
+    "推荐一些中国的美食",
+    '将"你好,世界"翻译为英文',
+    "太阳系的8大行星分别是什么",
+    "海水为什么是咸的？"
+)
 
 
 def parse_args(argv=None):
