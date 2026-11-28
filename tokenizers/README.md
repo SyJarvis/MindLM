@@ -1,23 +1,23 @@
 # Tokenizers
 
-本目录并列保留两套 tokenizer，服务重新预训练+SFT 的收敛主线。来源与指纹均已核验（2026-11-20）。
+当前预训练与 SFT 主线使用本目录的 `mindlm_tokenizer/`。训练和数据处理命令默认解析仓库内该目录，也可以用各入口的 tokenizer 参数显式覆盖；覆盖时必须保证数据、模型和训练/推理模板一致。
 
-## mindlm_tokenizer/ —— 新预训练线（自研小词表）
+## mindlm_tokenizer
 
-- 来源：h100-04:/home/runke/MiniDLLM/mindlm_tokenizer（4 文件，SHA256 与源端逐项一致）
-- 词表 6,400（BPE，自研裁剪，Qwen3 派生谱系；tokenizer_config 内 added_tokens 4 个、model_max_length 32768）
-- 用途：mindlm_0.2b_gdn 重新预训练的编码器。embedding 参数从 Qwen3 词表的 116.8M 降到约 4.9M（dim 768），把参数留给主干。
-- 指纹：merges 29b0d4f6...、tokenizer_config 96c32156...、tokenizer.json e78f46fc...、vocab 8a49c1ad...
+- 本地 BPE tokenizer，实际 `len(tokenizer) = 6400`。
+- 特殊 token：`<unk>` = 0、`<s>` = 1、`</s>` = 2、`<pad>` = 3。
+- 预训练正文编码不自动添加 BOS/EOS；数据流在文末尚无 EOS 时追加 `</s>`，再打包为固定宽度 record。
+- `tokenizer_config.json` 的 `model_max_length` 为 32768；`mindlm_0.3b` 的模型上下文为 2048，`mindlm_0.2b_gdn` 为 4096。tokenizer 上限不改变模型上下文，离线打包长度应与选定模型一致。
+- `config/mindlm_0.2b_gdn.json` 保留历史词表值 151669。训练入口通过 `build_model_config` 按实际 tokenizer 长度和特殊 token ID 覆盖这些值，不需要手动修改模型 JSON。
 
-## minicpm5_tokenizer/ —— SFT/对话线（MiniCPM5 官方词表+模板）
+## SFT 模板
 
-- 来源：60:/mnt/data2/reexen_datasets/llm_training/MindLM/minicpm5_tokenizer（4 文件；tokenizer.json 与 MiniCPM5-1B-SFT 官方模型逐位一致，SHA 3e065a55...）
-- 词表 130,072（BPE + 510 added tokens），含 chat_template.jinja（7451a05c...）与 special_tokens_map（82d96d7a...）
-- 用途：SFT 阶段对话渲染与模板固定的参考线；不替代上述预训练编码器。
-- 与旧 qwen3_tokenizer 的关系：qwen3_tokenizer（151,669 词表，指纹 aeb13307...）仍留在仓库根目录并保持原位，属旧主线历史资产；新主线以本目录为准。
+`python -m data_process.pack_sft` 与在线 `StreamingSFTDataset` 共用 `data_process/sft_stream.py`，直接调用 tokenizer 内置模板。用户轮和助手轮使用 `<s>` / `</s>` 标记，助手监督区间包含回答末尾的 EOS。
 
-## 边界
+模板渲染工具 schema、助手的 `<tool_call>` 与 tool-role 返回消息。工具返回是上下文，不计入助手损失；助手最终内容、结构化调用和 `</s>` 参与监督。数据规范化排除 `reasoning_content`，并拒绝格式错误的工具信息、未声明函数的结构化调用和没有最终回答或调用的对话。
 
-- 两套 tokenizer 并存不表示两个模型：模型结构不变（mindlm_0.2b_gdn，GDN×12+Attn×4）。
-- 新预训练的 tokenizer/config/数据指纹、边界 token 与切分种子在启动训练前统一冻结并写入训练合同；本目录文件一经冻结不再改动。
-- 词表 6,400 对 4096-context 的预训练合同有效性（coverage/fertility 对 V6 语料）需在流式通路验收时用实测数据确认，此处不作承诺。
+打包器不再提供 `--template_style` 兼容分支，当前打包器仅使用 MindLM 模板。
+
+## 一致性
+
+离线 packed 数据和在线 tokenize 使用同一套 token ID 与文档边界规则。重新生成数据或恢复训练时，应保持 tokenizer 文件、切分 seed、边界 token 和模型配置合同一致。目录中的其他 tokenizer 资产不改变主线默认选择。
