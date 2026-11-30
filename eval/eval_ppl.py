@@ -1,4 +1,4 @@
-"""Compute held-out perplexity for a MindLM pretraining checkpoint."""
+"""Evaluate token-weighted held-out perplexity on validated packed data."""
 
 import argparse
 import json
@@ -6,103 +6,57 @@ import math
 import sys
 from pathlib import Path
 
-import numpy as np
 import torch
-from torch.utils.data import DataLoader, Dataset
-from transformers import AutoTokenizer
+from torch.utils.data import DataLoader, Subset
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(PROJECT_ROOT))
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-
-from eval_common import default_tokenizer_path, inference_context, load_checkpoint_with_tokenizer_check, supported_configs
-from modeling_mindlm import MindLM
-from training_utils import build_model_config
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from data_process.pretrain_stream import resolve_boundary_token
+from dataset import PackedPretrainDataset
+from eval.eval_common import add_model_arguments, load_model, write_json
+from pretrain import evaluate, validate_dataset_boundary
 
 
-class HeldoutPackedDataset(Dataset):
-    """Memory-map the leading N records of a packed .bin as held-out data."""
-
-    def __init__(self, prefix, max_length, num_records):
-        prefix = Path(prefix)
-        self.tokens = np.memmap(
-            prefix.with_suffix(".bin"),
-            dtype=np.uint32,
-            mode="r",
-            shape=(num_records[1], max_length + 1),
-        )[: num_records[0]]
-        self.max_length = max_length
-
-    def __len__(self):
-        return len(self.tokens)
-
-    def __getitem__(self, index):
-        record = self.tokens[index]
-        input_ids = torch.from_numpy(np.asarray(record[:-1], dtype=np.int64).copy())
-        targets = torch.from_numpy(np.asarray(record[1:], dtype=np.int64).copy())
-        loss_mask = torch.ones(self.max_length, dtype=torch.int64)
-        return input_ids, targets, loss_mask
-
-
-def main():
-    parser = argparse.ArgumentParser(description="MindLM pretraining held-out PPL")
-    parser.add_argument("--config", choices=supported_configs(), default="mindlm_0.2b_gdn")
-    parser.add_argument("--checkpoint", required=True)
-    parser.add_argument("--tokenizer_path", default=None)
-    parser.add_argument("--packed_prefix", required=True, help="Packed held-out <prefix>.bin/.json")
-    parser.add_argument("--num_records", type=int, default=256, help="Number of leading packed records to evaluate (0 = all)")
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    add_model_arguments(parser)
+    parser.add_argument("--packed_prefix", required=True, help="Held-out <prefix>.bin/.json")
+    parser.add_argument("--num_records", type=int, default=256, help="Leading records to evaluate; 0 = all")
     parser.add_argument("--batch_size", type=int, default=4)
-    parser.add_argument("--device", default="cpu")
-    parser.add_argument("--json_out", default=None, help="write the result summary as JSON to this path")
-    args = parser.parse_args()
+    parser.add_argument("--loss_chunk_tokens", type=int, default=256)
+    parser.add_argument("--boundary_token", default=None, help="Defaults to the tokenizer EOS token")
+    args = parser.parse_args(argv)
+    if args.num_records < 0 or args.batch_size < 1 or args.loss_chunk_tokens < 1:
+        parser.error("num_records must be non-negative; batch_size and loss_chunk_tokens must be positive")
+    return args
 
-    with open(Path(args.packed_prefix).with_suffix(".json"), encoding="utf-8") as file:
-        bin_metadata = json.load(file)
-    total_records = bin_metadata["num_sequences"]
-    num_records = args.num_records if args.num_records > 0 else total_records
-    if num_records > total_records:
-        raise SystemExit(f"--num_records={num_records} exceeds the {total_records} records in the held-out bin")
 
-    dataset = HeldoutPackedDataset(args.packed_prefix, bin_metadata["sequence_length"], (num_records, total_records))
-    loader = DataLoader(dataset, batch_size=args.batch_size, shuffle=False, num_workers=2)
+def evaluate_ppl(model, tokenizer, args):
+    prefix = Path(args.packed_prefix)
+    metadata = json.loads(prefix.with_suffix(".json").read_text(encoding="utf-8"))
+    length = metadata.get("sequence_length")
+    if type(length) is not int or not 1 <= length <= model.config.max_seq_len:
+        raise ValueError(f"packed sequence_length {length!r} must be positive and within model context {model.config.max_seq_len}")
+    boundary, boundary_id = resolve_boundary_token(tokenizer, args.boundary_token)
+    dataset = PackedPretrainDataset(prefix, length, len(tokenizer), boundary_token=boundary)
+    validate_dataset_boundary(dataset, boundary_id)
+    records = min(args.num_records, len(dataset)) if args.num_records else len(dataset)
+    loader = DataLoader(Subset(dataset, range(records)), batch_size=args.batch_size, shuffle=False, num_workers=0)
+    device = torch.device(args.device)
+    metrics = evaluate(model, loader, device, "bfloat16" if device.type == "cuda" else "float32",
+                       args.loss_chunk_tokens)
+    mean_nll = metrics["val_loss"]
+    return {"heldout_prefix": str(prefix), "records": records,
+            "tokens": metrics["val_supervised_tokens"], "mean_nll": mean_nll, "ppl": math.exp(mean_nll)}
 
-    tokenizer = AutoTokenizer.from_pretrained(
-        default_tokenizer_path(args.tokenizer_path), trust_remote_code=True
-    )
-    model = MindLM(build_model_config(args.config, tokenizer)).to(args.device)
-    checkpoint_metadata = load_checkpoint_with_tokenizer_check(model, args.checkpoint, args.device, tokenizer)
-    model.eval()
 
-    total_nll, total_tokens = 0.0, 0
-    with inference_context(args.device):
-        for input_ids, targets, loss_mask in loader:
-            input_ids = input_ids.to(args.device)
-            targets = targets.to(args.device)
-            loss_mask = loss_mask.to(args.device)
-            logits = model(input_ids=input_ids).logits
-            log_probs = torch.log_softmax(logits.reshape(-1, logits.size(-1)).float(), dim=-1)
-            token_nll = -log_probs.gather(1, targets.reshape(-1, 1)).squeeze(1)
-            mask = loss_mask.reshape(-1).to(token_nll.dtype)
-            total_nll += (token_nll * mask).sum().item()
-            total_tokens += mask.sum().item()
-
-    mean_nll = total_nll / total_tokens
-    summary = {
-        "config": args.config,
-        "checkpoint": args.checkpoint,
-        "step": checkpoint_metadata.get("step") if isinstance(checkpoint_metadata, dict) else None,
-        "heldout_prefix": args.packed_prefix,
-        "records": num_records,
-        "tokens": int(total_tokens),
-        "mean_nll": round(mean_nll, 6),
-        "ppl": round(math.exp(mean_nll), 4),
-    }
+def main(argv=None):
+    args = parse_args(argv)
+    model, tokenizer, metadata = load_model(args)
+    summary = evaluate_ppl(model, tokenizer, args)
+    payload = {"model": metadata, **summary}
     print(json.dumps(summary, ensure_ascii=False))
-    if args.json_out:
-        Path(args.json_out).write_text(
-            json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
-        print(f"wrote {args.json_out}")
+    write_json(args.json_out, payload)
+    return payload
 
 
 if __name__ == "__main__":

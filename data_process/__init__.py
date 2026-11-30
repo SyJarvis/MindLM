@@ -1,1 +1,1 @@
-"""Data preparation implementations for MindLM training stages."""
+"""Pretraining and SFT token packing with shared streaming preprocessing."""

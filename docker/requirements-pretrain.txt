@@ -1,0 +1,2 @@
+# Overlay for the pinned base image; its PyTorch, Transformers and FA4 stay intact.
+nvidia-nccl-cu13==2.29.7 --hash=sha256:edd81538446786ec3b73972543e53bb43bcaf0bfc8ef76cb679fcc390ffe136d

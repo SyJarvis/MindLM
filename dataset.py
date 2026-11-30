@@ -4,62 +4,27 @@ from pathlib import Path
 
 import pandas as pd
 import numpy as np
-from torch.utils.data import Dataset
+from torch.utils.data import Dataset, IterableDataset, get_worker_info
 import torch
 import os
 
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
 
-class PretrainDataset(Dataset):
-    def __init__(self, df, tokenizer, max_length=512):
-        super().__init__()
-        if max_length < 2:
-            raise ValueError("max_length must be at least 2")
-        if tokenizer.pad_token_id is None:
-            raise ValueError("The tokenizer must define a pad token")
-        self.df = df
-        self.tokenizer = tokenizer
-        self.max_length = max_length
-        self.padding = tokenizer.pad_token_id
-
-    def __len__(self):
-        return self.df.shape[0]
-
-    def __getitem__(self, index: int):
-        sample = self.df.iloc[index]
-        text = str(sample['text'])
-        input_id = self.tokenizer(text).data['input_ids'][:self.max_length]
-        text_len = len(input_id)
-        # 没满最大长度的剩余部分
-        padding_len = self.max_length - text_len
-        input_id = input_id + [self.padding] * padding_len
-        # 0 means the padded token is excluded from the token-level loss.
-        loss_mask = [1] * text_len + [0] * padding_len
-
-        input_id = np.array(input_id)
-        X = np.array(input_id[:-1]).astype(np.int64)
-        Y = np.array(input_id[1:]).astype(np.int64)
-        loss_mask = np.array(loss_mask[1:]).astype(np.int64)
-        return torch.from_numpy(X), torch.from_numpy(Y), torch.from_numpy(loss_mask)
-
-
 class PackedPretrainDataset(Dataset):
-    """Memory-map fixed-length, Qwen3 chat-EOS-delimited token blocks.
+    """Memory-map fixed-length token blocks separated by the tokenizer EOS.
 
-    ``prepare_data.py --type pretrain`` writes ``<prefix>.bin`` and ``<prefix>.json``.
+    ``python -m data_process.pack_pretrain`` writes ``<prefix>.bin`` and ``<prefix>.json``.
     Every stored record has ``max_length + 1`` real tokens, so this dataset avoids
     padding and its loss mask is always one. It is intended for pretraining only;
     answer-only SFT masking remains in ``SFTDataset``.
     """
 
     FORMAT = "mindlm_packed_pretrain_v1"
-    BOUNDARY_TOKEN = "<|im_end|>"
+    BOUNDARY_TOKEN = "</s>"
 
     def __init__(self, prefix, max_length, tokenizer_vocab_size=None, boundary_token=None):
         super().__init__()
-        # Boundary token defaults to the legacy Qwen3 chat EOS; the streaming
-        # mainline (mindlm_tokenizer) passes its own EOS (</s>).
         self.boundary_token = boundary_token or self.BOUNDARY_TOKEN
         prefix = Path(prefix)
         self.tokens_path = prefix.with_suffix(".bin")
@@ -137,6 +102,89 @@ class PackedPretrainDataset(Dataset):
         input_ids = torch.from_numpy(np.asarray(record[:-1], dtype=np.int64).copy())
         targets = torch.from_numpy(np.asarray(record[1:], dtype=np.int64).copy())
         return input_ids, targets, self.loss_mask
+
+
+class StreamingPretrainDataset(IterableDataset):
+    """Tokenize JSONL lazily with the same X/Y/mask contract as packed data.
+
+    A resume cursor skips records from the deterministic split start. The
+    optional max_records also counts from that start, including skipped records.
+    Each epoch reopens the source; no record count or token cache is precomputed.
+    """
+
+    def __init__(self, corpus_path, tokenizer, max_length, split, seed=1337,
+                 heldout_ppm=5000, prefix_chars=30, window_rows=1024,
+                 boundary_token=None, max_records=None, rank=0, world_size=1):
+        super().__init__()
+        from data_process.pretrain_stream import StreamingPretrainLoader, resolve_boundary_token
+
+        if split not in ("train", "heldout"):
+            raise ValueError("split must be train or heldout")
+        if max_records is not None and (type(max_records) is not int or max_records < 1):
+            raise ValueError("max_records must be a positive integer or None")
+        self.corpus_path = Path(corpus_path)
+        if not self.corpus_path.is_file():
+            raise FileNotFoundError(self.corpus_path)
+        self.tokenizer = tokenizer
+        self.max_length = max_length
+        self.split = split
+        self.seed = seed
+        self.heldout_ppm = heldout_ppm
+        self.prefix_chars = prefix_chars
+        self.window_rows = window_rows
+        self.max_records = max_records
+        self.rank = rank
+        self.world_size = world_size
+        self.boundary_token, boundary_id = resolve_boundary_token(tokenizer, boundary_token)
+        # Validate all packing parameters without reading or tokenizing rows.
+        StreamingPretrainLoader(self.corpus_path, tokenizer, seq_len=max_length,
+                                seed=seed, prefix_chars=prefix_chars, heldout_ppm=heldout_ppm,
+                                boundary_token_id=boundary_id, window_rows=window_rows,
+                                rank=rank, world_size=world_size)
+        self.metadata = {
+            "format": PackedPretrainDataset.FORMAT,
+            "sequence_length": max_length,
+            "tokens_per_record": max_length + 1,
+            "tokenizer_vocab_size": len(tokenizer),
+            "boundary_token": self.boundary_token,
+            "boundary_token_id": boundary_id,
+            "dtype": "uint32",
+            "loss_mask_dtype": "uint8",
+        }
+        self.loss_mask = torch.ones(max_length, dtype=torch.uint8)
+        self.start_record = 0
+        self.stats = {}
+
+    def set_start_record(self, count):
+        if type(count) is not int or count < 0:
+            raise ValueError("start record must be a non-negative integer")
+        self.start_record = count
+
+    def __iter__(self):
+        from data_process.pretrain_stream import StreamingPretrainLoader
+
+        if get_worker_info() is not None:
+            raise ValueError("StreamingPretrainDataset requires num_workers=0")
+        loader = StreamingPretrainLoader(
+            self.corpus_path, self.tokenizer, seq_len=self.max_length, seed=self.seed,
+            prefix_chars=self.prefix_chars, heldout_ppm=self.heldout_ppm,
+            boundary_token_id=self.metadata["boundary_token_id"], window_rows=self.window_rows,
+            rank=self.rank, world_size=self.world_size,
+        )
+        self.stats = loader.stats
+        records = loader.stream(self.split, max_records=self.max_records)
+        seen = 0
+        try:
+            for record in records:
+                seen += 1
+                if seen <= self.start_record:
+                    continue
+                yield (torch.tensor(record[:-1], dtype=torch.int64),
+                       torch.tensor(record[1:], dtype=torch.int64), self.loss_mask)
+            if seen < self.start_record:
+                raise ValueError(f"start record {self.start_record} exceeds {seen} available {self.split} records")
+        finally:
+            records.close()
 
 
 class SFTDataset(Dataset):
