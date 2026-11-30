@@ -13,7 +13,7 @@ import numpy as np
 from data_process.pretrain_stream import StreamingPretrainLoader, resolve_boundary_token
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_INPUT_JSONL = "/home/runke/MiniDLLM/data/pretrain_t2t.jsonl"
+DEFAULT_INPUT_JSONL = "data/pretrain_t2t.jsonl"
 DEFAULT_TOKENIZER_PATH = REPOSITORY_ROOT / "tokenizers" / "mindlm_tokenizer"
 
 

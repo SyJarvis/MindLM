@@ -387,7 +387,7 @@ class StreamingPretrainTrainingTest(unittest.TestCase):
         self.assertTrue(packed.tokenizer_path.endswith("tokenizers/mindlm_tokenizer"))
         online = pretrain.parse_args(["--data_mode", "streaming", "--schedule_updates", "10"])
         self.assertEqual(online.num_workers, 0)
-        self.assertEqual(online.data_path, "/home/runke/MiniDLLM/data/pretrain_t2t.jsonl")
+        self.assertEqual(online.data_path, "data/pretrain_t2t.jsonl")
         pretrain.validate_args(packed)
         pretrain.validate_args(online)
         invalid = [

@@ -47,7 +47,7 @@ REPOSITORY_ROOT = Path(__file__).resolve().parent
 CHECKPOINT_STATE_KEY = "pretrain"
 CHECKPOINT_STATE_VERSION = 2
 HASH_BLOCK_BYTES = 8 * 1024 * 1024
-DEFAULT_CORPUS = "/home/runke/MiniDLLM/data/pretrain_t2t.jsonl"
+DEFAULT_CORPUS = "data/pretrain_t2t.jsonl"
 MUTABLE_RESUME_KEYS = frozenset({
     "batch_size",
     "gradient_accumulation_steps",
