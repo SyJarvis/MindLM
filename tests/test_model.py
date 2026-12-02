@@ -1,5 +1,7 @@
 """Model configuration, forward/generation contracts and attention numerics."""
 
+import copy
+import io
 import math
 import unittest
 from unittest import mock
@@ -9,8 +11,8 @@ import torch.nn.functional as F
 
 from mindlm import modeling_mindlm
 from mindlm.config import load_config
-from mindlm.modeling_mindlm import Attention, GatedDeltaNet, MindLM, MindLMConfig, l2norm
-from training_utils import masked_lm_head_loss
+from mindlm.modeling_mindlm import Attention, GatedDeltaNet, MindLM, MindLMConfig, MoEGate, MOEFeedForward, l2norm
+from training_utils import build_model_config, masked_lm_head_loss
 
 
 def small_config(**overrides):
@@ -122,6 +124,193 @@ class ModelForwardTest(unittest.TestCase):
             torch.testing.assert_close(parameter.grad, reference_grads[name], rtol=3e-5, atol=2e-6)
         with self.assertRaisesRegex(ValueError, "labels require"):
             model(input_ids=input_ids, labels=targets, return_logits=False)
+
+
+class MoEModelTest(unittest.TestCase):
+    def config(self, **overrides):
+        values = dict(use_moe=True, n_routed_experts=4, num_experts_per_tok=2,
+                      n_shared_experts=1, moe_intermediate_size=6,
+                      shared_expert_intermediate_size=12, aux_loss_alpha=0.02,
+                      scoring_func="softmax", norm_topk_prob=True, seq_aux=True)
+        values.update(overrides)
+        return small_config(**values)
+
+    def test_named_moe_config_has_requested_parameter_budget_without_allocating_weights(self):
+        config = MindLMConfig(**load_config("mindlm_7b_a1b"))
+        tokenizer = mock.MagicMock(
+            pad_token_id=151643, eos_token_id=151645, bos_token_id=None,
+            all_special_tokens=["<|endoftext|>", "<|im_end|>"],
+        )
+        tokenizer.__len__.return_value = 151669
+        tokenizer.convert_tokens_to_ids.return_value = 151643
+        training_config = build_model_config("mindlm_7b_a1b", tokenizer)
+        self.assertEqual(len(tokenizer), 151669)
+        self.assertEqual(config.vocab_size, len(tokenizer))
+        self.assertEqual(training_config.vocab_size, config.vocab_size)
+        self.assertEqual(training_config.eos_token_id, tokenizer.eos_token_id)
+        self.assertEqual(training_config.pad_token_id, tokenizer.pad_token_id)
+        self.assertEqual(training_config.bos_token_id, 151643)
+        tokenizer.convert_tokens_to_ids.assert_called_once_with("<|endoftext|>")
+        restored = MindLMConfig.from_dict(config.to_dict())
+        for field in ("use_moe", "n_routed_experts", "num_experts_per_tok", "n_shared_experts",
+                      "moe_intermediate_size", "shared_expert_intermediate_size", "router_dtype"):
+            self.assertEqual(getattr(restored, field), getattr(config, field))
+        self.assertEqual((config.dim, config.n_layers, config.n_heads, config.n_kv_heads),
+                         (2048, 24, 16, 4))
+        self.assertEqual((config.n_routed_experts, config.num_experts_per_tok, config.n_shared_experts),
+                         (128, 8, 1))
+        self.assertEqual((config.moe_intermediate_size, config.shared_expert_intermediate_size), (336, 672))
+        self.assertEqual(config.layer_types, (["linear_attention"] * 3 + ["attention"]) * 6)
+        with torch.device("meta"):
+            model = MindLM(config)
+        self.assertTrue(all(isinstance(layer.feed_forward, MOEFeedForward) for layer in model.layers))
+        self.assertEqual(sum(parameter.numel() for parameter in model.parameters()), 7_010_357_536)
+        self.assertEqual(model.layers[0].feed_forward.experts[0].w1.out_features, 336)
+        self.assertEqual(model.layers[0].feed_forward.shared_experts.w1.out_features, 672)
+
+    def test_expert_dimensions_are_explicit_and_invalid_moe_settings_fail_early(self):
+        module = MOEFeedForward(self.config(hidden_dim=512, multiple_of=256))
+        self.assertEqual(module.experts[0].w1.out_features, 6)
+        self.assertEqual(module.shared_experts.w1.out_features, 12)
+        for change in ({"num_experts_per_tok": 5}, {"num_experts_per_tok": 0},
+                       {"moe_intermediate_size": None}, {"moe_intermediate_size": 0},
+                       {"shared_expert_intermediate_size": 0}, {"n_shared_experts": 2},
+                       {"router_dtype": "bfloat16"}, {"scoring_func": "sigmoid"},
+                       {"router_bias": True}, {"drop_tokens": True}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.config(**change)
+
+    def test_router_stays_fp32_under_autocast_and_normalizes_selected_weights(self):
+        torch.manual_seed(501)
+        gate = MoEGate(self.config()).bfloat16().train()
+        x = torch.randn(2, 3, 32).bfloat16()
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            indices, weights, aux = gate(x)
+        scores = F.linear(x.float().reshape(-1, 32), gate.weight.float()).softmax(-1)
+        expected = scores.gather(1, indices)
+        expected = expected / expected.sum(-1, keepdim=True)
+        self.assertEqual(weights.dtype, torch.float32)
+        self.assertEqual(aux.dtype, torch.float32)
+        torch.testing.assert_close(weights, expected, rtol=0, atol=0)
+        torch.testing.assert_close(weights.sum(-1), torch.ones(6))
+        self.assertTrue(torch.isfinite(weights).all())
+        self.assertTrue(torch.isfinite(aux))
+
+    def test_dispatch_and_all_gradients_match_dense_expert_oracle_with_unused_experts(self):
+        torch.manual_seed(502)
+        module = MOEFeedForward(self.config(aux_loss_alpha=0)).train()
+        with torch.no_grad():
+            module.gate.weight.copy_(torch.tensor([0.05, 0.025, -0.025, -0.05])[:, None].expand(4, 32))
+        reference = copy.deepcopy(module)
+        x = torch.rand(2, 32, 3).transpose(1, 2).requires_grad_()
+        reference_x = x.detach().clone().requires_grad_()
+        actual, aux = module(x)
+        scores = F.linear(reference_x, reference.gate.weight).softmax(-1)
+        selected = scores.argsort(dim=-1, descending=True)[..., :2]
+        selection_mask = F.one_hot(selected, num_classes=4).sum(dim=-2).bool()
+        weights = scores.masked_fill(~selection_mask, 0)
+        weights = weights / weights.sum(-1, keepdim=True)
+        all_expert_outputs = torch.stack([expert(reference_x) for expert in reference.experts], dim=-2)
+        expected = (all_expert_outputs * weights.unsqueeze(-1)).sum(-2) + reference.shared_experts(reference_x)
+        self.assertIsNone(aux)
+        torch.testing.assert_close(actual, expected, rtol=2e-5, atol=2e-6)
+        coefficients = torch.randn_like(actual)
+        (actual * coefficients).sum().backward()
+        (expected * coefficients).sum().backward()
+        torch.testing.assert_close(x.grad, reference_x.grad, rtol=2e-5, atol=2e-6)
+        for (name, parameter), (_, expected_parameter) in zip(module.named_parameters(), reference.named_parameters()):
+            with self.subTest(parameter=name):
+                actual_grad = parameter.grad if parameter.grad is not None else torch.zeros_like(parameter)
+                expected_grad = expected_parameter.grad if expected_parameter.grad is not None else torch.zeros_like(parameter)
+                torch.testing.assert_close(actual_grad, expected_grad, rtol=2e-5, atol=2e-6)
+        self.assertIsNone(module.experts[2].w1.weight.grad)
+        self.assertIsNone(module.experts[3].w1.weight.grad)
+        self.assertGreater(module.gate.weight.grad.abs().sum().item(), 0)
+        inference, inference_aux = module.eval()(x.detach())
+        torch.testing.assert_close(inference, actual.detach(), rtol=0, atol=0)
+        self.assertIsNone(inference_aux)
+
+    def test_sequence_and_batch_aux_losses_match_assignment_frequencies(self):
+        torch.manual_seed(503)
+        x = torch.randn(2, 3, 32)
+        for seq_aux in (False, True):
+            with self.subTest(seq_aux=seq_aux):
+                gate = MoEGate(self.config(seq_aux=seq_aux)).train()
+                indices, _, aux = gate(x)
+                probabilities = F.linear(x, gate.weight).softmax(-1)
+                groups = [(indices.reshape(2, 3, 2)[i], probabilities[i]) for i in range(2)] \
+                    if seq_aux else [(indices, probabilities.reshape(-1, 4))]
+                terms = []
+                for assignments, group_probabilities in groups:
+                    counts = torch.tensor([sum(int(index == expert) for index in assignments.flatten())
+                                           for expert in range(4)], dtype=torch.float32)
+                    frequencies = counts / assignments.numel()
+                    terms.append(4 * (frequencies * group_probabilities.mean(0)).sum())
+                expected = torch.stack(terms).mean() * 0.02
+                torch.testing.assert_close(aux, expected)
+                aux.backward()
+                self.assertTrue(torch.isfinite(gate.weight.grad).all())
+                self.assertGreater(gate.weight.grad.abs().sum().item(), 0)
+                self.assertIsNone(gate.eval()(x)[2])
+
+    def test_no_shared_expert_and_bfloat16_output(self):
+        module = MOEFeedForward(self.config(n_shared_experts=0)).bfloat16().train()
+        x = torch.randn(2, 3, 32).bfloat16().requires_grad_()
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            output, aux = module(x)
+            loss = output.float().square().mean() + aux
+        self.assertEqual(output.dtype, x.dtype)
+        loss.backward()
+        self.assertTrue(torch.isfinite(x.grad).all())
+        self.assertTrue(torch.isfinite(module.gate.weight.grad).all())
+
+    def test_checkpointing_preserves_model_aux_loss_and_gradients(self):
+        torch.manual_seed(504)
+        model = MindLM(self.config(gradient_checkpointing="off")).train()
+        checkpointed = MindLM(self.config(gradient_checkpointing="all")).train()
+        checkpointed.load_state_dict(model.state_dict())
+        observed = []
+        handles = [layer.feed_forward.register_forward_hook(lambda _module, _inputs, output: observed.append(output[1]))
+                   for layer in model.layers]
+        tokens, labels = torch.randint(67, (2, 5)), torch.randint(67, (2, 5))
+        expected = model(input_ids=tokens, labels=labels)
+        for handle in handles:
+            handle.remove()
+        torch.testing.assert_close(expected.aux_loss, torch.stack(observed).mean())
+        torch.testing.assert_close(expected.loss,
+            F.cross_entropy(expected.logits.flatten(0, 1), labels.flatten()) + expected.aux_loss)
+        hidden_only = model(input_ids=tokens, return_logits=False)
+        torch.testing.assert_close(hidden_only.aux_loss, expected.aux_loss)
+        actual = checkpointed(input_ids=tokens, labels=labels)
+        torch.testing.assert_close(actual.loss, expected.loss, rtol=0, atol=0)
+        expected.loss.backward()
+        actual.loss.backward()
+        for (name, parameter), (_, reference) in zip(checkpointed.named_parameters(), model.named_parameters()):
+            with self.subTest(parameter=name):
+                if reference.grad is None:
+                    self.assertIsNone(parameter.grad)
+                else:
+                    torch.testing.assert_close(parameter.grad, reference.grad, rtol=3e-5, atol=2e-6)
+
+    def test_config_and_weights_round_trip_preserves_cached_inference(self):
+        torch.manual_seed(505)
+        model = MindLM(self.config()).eval()
+        buffer = io.BytesIO()
+        torch.save({"config": model.config.to_dict(), "model": model.state_dict()}, buffer)
+        buffer.seek(0)
+        payload = torch.load(buffer, weights_only=True)
+        restored = MindLM(MindLMConfig.from_dict(payload["config"])).eval()
+        restored.load_state_dict(payload["model"])
+        tokens = torch.randint(67, (2, 6))
+        with torch.no_grad():
+            expected = model(input_ids=tokens)
+            actual = restored(input_ids=tokens)
+            prefix = restored(input_ids=tokens[:, :4], use_cache=True)
+            suffix = restored(input_ids=tokens[:, 4:], past_key_values=prefix.past_key_values, use_cache=True)
+        self.assertIsNone(actual.aux_loss)
+        self.assertIs(restored.output.weight, restored.tok_embeddings.weight)
+        torch.testing.assert_close(actual.logits, expected.logits, rtol=0, atol=0)
+        torch.testing.assert_close(suffix.logits, expected.logits[:, 4:], rtol=3e-5, atol=2e-6)
 
 
 class GatedDeltaRuleTest(unittest.TestCase):

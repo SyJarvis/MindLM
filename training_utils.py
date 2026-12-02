@@ -11,6 +11,15 @@ from torch.utils.data import Sampler
 from torch.utils.checkpoint import checkpoint
 
 
+MOE_CONFIG_FIELDS = (
+    "use_moe", "first_k_dense_replace", "moe_layer_freq", "n_routed_experts",
+    "num_experts_per_tok", "n_shared_experts", "moe_intermediate_size",
+    "shared_expert_intermediate_size", "scoring_func", "norm_topk_prob",
+    "routed_scaling_factor", "router_bias", "router_dtype", "aux_loss_alpha",
+    "seq_aux", "drop_tokens",
+)
+
+
 def cosine_learning_rate(step, total_steps, warmup_steps, base_lr, min_lr_ratio=0.1):
     """Warmup followed by cosine decay, shared by all training entry points."""
     if warmup_steps < 0 or total_steps < 1 or base_lr <= 0:

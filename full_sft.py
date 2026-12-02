@@ -32,7 +32,7 @@ from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import DataLoader, Dataset
 
 from mindlm.modeling_mindlm import MindLM
-from training_utils import build_model_config, cosine_learning_rate, load_model_checkpoint, masked_lm_head_loss, save_training_checkpoint
+from training_utils import MOE_CONFIG_FIELDS, build_model_config, cosine_learning_rate, load_model_checkpoint, masked_lm_head_loss, save_training_checkpoint
 from pretrain import (batches_with_last, capture_rng_state, distributed_batches_with_last,
                       evaluate, fingerprint_tokenizer, restore_rng_state, seed_everything, sha256_file)
 
@@ -220,15 +220,17 @@ def parse_args(argv=None):
 
 
 def grouped_forward_loss(model, input_ids, targets, loss_mask, chunk_tokens=256, reduction="sum"):
-    """Dense MindLM backbone followed by the checkpointed, supervised-only head."""
+    """Supervised-only head loss with the backbone's MoE auxiliary loss."""
     if input_ids.size(1) > model.config.max_seq_len:
         raise ValueError("input length exceeds model max_seq_len")
-    h = model.dropout(model.tok_embeddings(input_ids))
-    pos_cis = model.pos_cis[:input_ids.size(1)] if model.pos_cis is not None else None
-    for layer in model.layers:
-        h, _ = layer(h, pos_cis)
-    h = model.norm(h)
-    return masked_lm_head_loss(model.output, h, targets, loss_mask, chunk_tokens, reduction=reduction)
+    output = model(input_ids=input_ids, return_logits=False)
+    loss = masked_lm_head_loss(model.output, output.last_hidden_state, targets, loss_mask,
+                               chunk_tokens, reduction=reduction)
+    if output.aux_loss is not None:
+        count = loss_mask.float().sum()
+        weight = count if reduction == "sum" else (count > 0).to(count.dtype)
+        loss = loss + weight * output.aux_loss
+    return loss
 
 
 class SFTLossModule(torch.nn.Module):
@@ -284,6 +286,8 @@ def _train_streaming(args):
                    "max_seq_len", "dropout", "norm_eps", "hidden_dim", "multiple_of", "layer_types",
                    "conv_kernel_size", "linear_attn_chunk_size")
     signature = {key: getattr(config, key) for key in config_keys}
+    if config.use_moe:
+        signature.update({key: getattr(config, key) for key in MOE_CONFIG_FIELDS})
     differences = {key: (metadata.get("config", {})[key], value) for key, value in signature.items()
                    if key in metadata.get("config", {}) and metadata["config"][key] != value}
     if differences:
@@ -347,7 +351,7 @@ def _train_streaming(args):
     loss_model = SFTLossModule(model, args.loss_chunk_tokens)
     if world > 1:
         loss_model = DistributedDataParallel(loss_model, device_ids=[device.index] if device.type == "cuda" else None,
-                                            broadcast_buffers=False)
+                                            broadcast_buffers=False, find_unused_parameters=config.use_moe)
         seed_everything(args.seed + rank, device)
     if state is not None:
         optimizer.load_state_dict(metadata["optimizer"])
@@ -518,6 +522,8 @@ def main():
         "layer_types", "conv_kernel_size", "linear_attn_chunk_size",
     )
     config_signature = {key: getattr(config, key) for key in config_fields}
+    if config.use_moe:
+        config_signature.update({key: getattr(config, key) for key in MOE_CONFIG_FIELDS})
     # Load on CPU: weights-only starts must not leave checkpoint optimizer tensors on GPU.
     model = MindLM(config)
     metadata = load_model_checkpoint(model, args.resume_from, "cpu")

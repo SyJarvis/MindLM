@@ -64,6 +64,8 @@ def main():
         with autocast_context:
             outputs = model(input_ids=input_ids)
             loss = masked_language_model_loss(outputs.logits, targets, loss_mask)
+            if outputs.aux_loss is not None:
+                loss = loss + outputs.aux_loss
         loss.backward()
         optimizer.step()
         return loss

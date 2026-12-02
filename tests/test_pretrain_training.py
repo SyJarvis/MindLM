@@ -30,14 +30,61 @@ from mindlm.modeling_mindlm import MindLM, MindLMConfig
 torch.set_num_threads(1)
 
 
-def small_config(dropout=0):
-    return MindLMConfig(
+def small_config(dropout=0, **overrides):
+    values = dict(
         dim=16, n_layers=2, n_heads=4, n_kv_heads=2, linear_attn_heads=2,
         vocab_size=32, max_seq_len=6, hidden_dim=32, multiple_of=8,
         layer_types=["attention", "linear_attention"], dropout=dropout,
         linear_attn_backend="fla", attention_backend="flash_attn_4",
         gradient_checkpointing="off",
     )
+    values.update(overrides)
+    return MindLMConfig(**values)
+
+
+def small_moe_config(**overrides):
+    values = dict(use_moe=True, n_routed_experts=8, num_experts_per_tok=2,
+                  n_shared_experts=1, moe_intermediate_size=12,
+                  shared_expert_intermediate_size=20, aux_loss_alpha=0.1,
+                  gradient_checkpointing="all")
+    values.update(overrides)
+    return small_config(**values)
+
+
+class MoEPretrainLossTest(unittest.TestCase):
+    def test_summed_loss_includes_auxiliary_gradients_and_empty_batches_contribute_zero(self):
+        torch.manual_seed(231)
+        model = MindLM(small_moe_config()).train()
+        inputs = torch.randint(32, (2, 5))
+        targets = torch.randint(32, inputs.shape)
+        mask = torch.tensor([[0, 0, 1, 1, 1], [0, 1, 1, 1, 1]])
+        output = model(input_ids=inputs)
+        ce = F.cross_entropy(output.logits[mask.bool()], targets[mask.bool()], reduction="sum")
+        expected = ce + mask.sum() * output.aux_loss
+        expected.backward()
+        gradients = {name: parameter.grad.clone() if parameter.grad is not None else None
+                     for name, parameter in model.named_parameters()}
+        model.zero_grad(set_to_none=True)
+        actual = pretrain.forward_loss(model, inputs, targets, mask, 2)
+        torch.testing.assert_close(actual, expected)
+        self.assertGreater(float((actual - ce).detach()), 0)
+        actual.backward()
+        for name, parameter in model.named_parameters():
+            torch.testing.assert_close(parameter.grad, gradients[name], atol=2e-6, rtol=3e-5)
+        model.zero_grad(set_to_none=True)
+        empty = pretrain.forward_loss(model, inputs[:, :1], targets[:, :1], torch.zeros(2, 1), 2)
+        self.assertEqual(empty.item(), 0)
+        empty.backward()
+        self.assertTrue(all(p.grad is None or not p.grad.count_nonzero() for p in model.parameters()))
+
+    def test_evaluation_remains_cross_entropy_only(self):
+        model = MindLM(small_moe_config()).eval()
+        inputs = torch.randint(32, (1, 4))
+        targets = torch.randint(32, inputs.shape)
+        output = model(input_ids=inputs)
+        self.assertIsNone(output.aux_loss)
+        expected = F.cross_entropy(output.logits.flatten(0, 1), targets.flatten(), reduction="sum")
+        torch.testing.assert_close(pretrain.forward_loss(model, inputs, targets, torch.ones_like(targets), 2), expected)
 
 
 def assert_nested_equal(testcase, actual, expected):
@@ -229,6 +276,23 @@ class PackedPretrainTrainingTest(unittest.TestCase):
             torch.save(checkpoint, path)
             with self.assertRaises(ValueError):
                 self.run_main(Path(directory) / "invalid_epoch_complete", inputs, small_config(), resume=path)
+
+    def test_legacy_dense_resume_without_moe_defaults_and_moe_routing_mismatch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            inputs = self.inputs(directory)
+            _, legacy, _, _, _ = self.run_main(Path(directory) / "dense", inputs, small_config(), limit=1)
+            for config in (legacy["config"], legacy["extra_state"]["pretrain"]["contract"]["config"]):
+                for key in pretrain.MOE_CONFIG_FIELDS:
+                    config.pop(key, None)
+            path = Path(directory) / "legacy.pt"
+            torch.save(legacy, path)
+            _, resumed, _, _, _ = self.run_main(Path(directory) / "resumed", inputs, small_config(), resume=path)
+            self.assertTrue(resumed["epoch_complete"])
+            config = small_moe_config()
+            path, _, _, _, _ = self.run_main(Path(directory) / "moe", inputs, config, limit=1)
+            changed = small_moe_config(num_experts_per_tok=3)
+            with self.assertRaisesRegex(ValueError, "resume contract mismatch"):
+                self.run_main(Path(directory) / "wrong_routing", inputs, changed, resume=path)
 
     def test_heldout_token_mean_preserves_rng_gradient_and_train_mode(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -510,7 +574,7 @@ class StreamingPretrainTrainingTest(unittest.TestCase):
                 self.run_training(corpus, Path(directory) / "source", extra=["--resume_from", str(path)])
 
 
-def _distributed_training_worker(rank, directory):
+def _distributed_training_worker(rank, directory, use_moe=False):
     root = Path(directory)
     torch.set_num_threads(1)
     dist.init_process_group("gloo", init_method=(root / "rendezvous").as_uri(),
@@ -523,9 +587,11 @@ def _distributed_training_worker(rank, directory):
         for stop in (1, 2):
             runs.extend([(f"stop{stop}", stop, None, 0.2, 2),
                          (f"resume{stop}", 0, f"stop{stop}", 0.2, 2)])
+        if use_moe:
+            runs = runs[:1]
         for label, limit, resume, dropout, epochs in runs:
             seen, updates, models = [], [], []
-            cfg = small_config(dropout)
+            cfg = small_moe_config(dropout=dropout) if use_moe else small_config(dropout)
             cfg.gradient_checkpointing = "all"
 
             def make_model(config):
@@ -559,6 +625,51 @@ def _distributed_training_worker(rank, directory):
 
 
 class DistributedPretrainTrainingTest(unittest.TestCase):
+    def test_moe_unused_experts_empty_rank_and_token_weighted_auxiliary_gradients(self):
+        with tempfile.TemporaryDirectory(prefix="mindlm-moe-ddp-") as directory:
+            root = Path(directory)
+            train, heldout = [], []
+            for index in range(1000):
+                text = f"{index:06d}"
+                (heldout if document_keys(text, 1337, 30, 500000)[2] else train).append(text)
+                if len(train) >= 7 and len(heldout) >= 7:
+                    break
+            rows = [text for pair in zip(train[:7], heldout[:7]) for text in pair]
+            (root / "pretrain_t2t.jsonl").write_text("".join(json.dumps({"text": x}) + "\n" for x in rows))
+            context = mp.spawn(_distributed_training_worker, args=(directory, True), nprocs=2, join=False)
+            deadline = time.monotonic() + 90
+            try:
+                while not context.join(timeout=1):
+                    if time.monotonic() > deadline:
+                        self.fail("distributed MoE training did not finish within 90 seconds")
+            finally:
+                for process in context.processes:
+                    if process.is_alive():
+                        process.terminate()
+                    process.join(timeout=5)
+            results = [torch.load(root / f"gradient-rank{rank}.pt", weights_only=True) for rank in range(2)]
+            self.assertTrue(all(not batch.any() for batch in results[1]["seen"]))
+            self.assertEqual([len(result["updates"]) for result in results], [2, 2])
+            first = 0
+            for index, update in enumerate(results[0]["updates"]):
+                reference = MindLM(small_moe_config()).train()
+                reference.load_state_dict(update["model"])
+                total, count = 0, 0
+                for ids in results[0]["seen"][first:update["micro_count"]]:
+                    targets = torch.cat([ids[:, 1:], torch.full((ids.size(0), 1), 31, dtype=torch.long)], dim=1)
+                    output = reference(input_ids=ids)
+                    total = total + F.cross_entropy(output.logits.flatten(0, 1), targets.flatten(), reduction="sum")
+                    total = total + ids.numel() * output.aux_loss
+                    count += ids.numel()
+                first = update["micro_count"]
+                (total / count).backward()
+                for rank, result in enumerate(results):
+                    actual = result["updates"][index]["grads"]
+                    for name, parameter in reference.named_parameters():
+                        gradient = parameter.grad if parameter.grad is not None else torch.zeros_like(parameter)
+                        torch.testing.assert_close(actual.get(name, torch.zeros_like(parameter)), gradient,
+                                                   atol=3e-6, rtol=5e-5, msg=f"rank {rank}: {name}")
+
     def test_sharded_uneven_training_global_gradients_and_exact_resume(self):
         with tempfile.TemporaryDirectory(prefix="mindlm-ddp-test-") as directory:
             root = Path(directory)

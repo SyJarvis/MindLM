@@ -60,6 +60,7 @@ class MindLMCausalLMOutputWithPast(CausalLMOutputWithPast):
     """Causal LM output extended with the pre-head hidden state."""
 
     last_hidden_state: Optional[torch.FloatTensor] = None
+    aux_loss: Optional[torch.FloatTensor] = None
 
 class RMSNorm(nn.Module):
     """RMSNorm实现"""
@@ -486,6 +487,80 @@ class FeedForward(nn.Module):
     def forward(self, x):
         return self.dropout(self.w2(F.silu(self.w1(x)) * self.w3(x)))
 
+
+class MoEGate(nn.Module):
+    """FP32 token routing and differentiable load-balancing loss."""
+    def __init__(self, args):
+        super().__init__()
+        self.top_k = args.num_experts_per_tok
+        self.n_routed_experts = args.n_routed_experts
+        self.alpha = args.aux_loss_alpha
+        self.seq_aux = args.seq_aux
+        self.norm_topk_prob = args.norm_topk_prob
+        self.routed_scaling_factor = args.routed_scaling_factor
+        self.weight = nn.Parameter(torch.empty(self.n_routed_experts, args.dim))
+        nn.init.kaiming_uniform_(self.weight, a=math.sqrt(5))
+
+    def forward(self, hidden_states):
+        bsz, seq_len, dim = hidden_states.shape
+        with torch.autocast(device_type=hidden_states.device.type, enabled=False):
+            logits = F.linear(hidden_states.reshape(-1, dim).float(), self.weight.float())
+            scores = logits.softmax(dim=-1)
+            topk_weight, topk_idx = torch.topk(scores, k=self.top_k, dim=-1, sorted=False)
+            if self.norm_topk_prob:
+                topk_weight = topk_weight / topk_weight.sum(dim=-1, keepdim=True).clamp_min(1e-20)
+            topk_weight = topk_weight * self.routed_scaling_factor
+
+            aux_loss = None
+            if self.training and self.alpha > 0:
+                if self.seq_aux:
+                    counts = scores.new_zeros(bsz, self.n_routed_experts)
+                    counts.scatter_add_(1, topk_idx.reshape(bsz, -1),
+                                        scores.new_ones(bsz, seq_len * self.top_k))
+                    frequencies = counts / (seq_len * self.top_k / self.n_routed_experts)
+                    probabilities = scores.reshape(bsz, seq_len, -1).mean(dim=1)
+                    aux_loss = (frequencies * probabilities).sum(dim=1).mean() * self.alpha
+                else:
+                    counts = scores.new_zeros(self.n_routed_experts)
+                    counts.scatter_add_(0, topk_idx.reshape(-1),
+                                        scores.new_ones(topk_idx.numel()))
+                    frequencies = counts * (self.n_routed_experts / topk_idx.numel())
+                    aux_loss = (frequencies * scores.mean(dim=0)).sum() * self.alpha
+        return topk_idx, topk_weight, aux_loss
+
+
+class MOEFeedForward(nn.Module):
+    """Dropless reference MoE with independently sized shared and routed experts."""
+    def __init__(self, args):
+        super().__init__()
+        self.experts = nn.ModuleList([
+            FeedForward(args.dim, args.moe_intermediate_size, args.multiple_of, args.dropout)
+            for _ in range(args.n_routed_experts)
+        ])
+        self.gate = MoEGate(args)
+        self.shared_experts = (
+            FeedForward(args.dim, args.shared_expert_intermediate_size, args.multiple_of, args.dropout)
+            if args.n_shared_experts else None
+        )
+
+    def forward(self, x):
+        topk_idx, topk_weight, aux_loss = self.gate(x)
+        flat_x = x.reshape(-1, x.shape[-1])
+        accumulator_dtype = torch.float32 if x.dtype in (torch.float16, torch.bfloat16) else x.dtype
+        output = torch.zeros(flat_x.shape, device=x.device, dtype=accumulator_dtype)
+        for index, expert in enumerate(self.experts):
+            token_indices, slots = torch.where(topk_idx == index)
+            if token_indices.numel() == 0:
+                continue
+            expert_output = expert(flat_x[token_indices]).to(accumulator_dtype)
+            weights = topk_weight[token_indices, slots].to(accumulator_dtype)
+            output.index_add_(0, token_indices, expert_output * weights.unsqueeze(-1))
+        output = output.reshape_as(x).to(x.dtype)
+        if self.shared_experts is not None:
+            output = output + self.shared_experts(x).to(x.dtype)
+        return output, aux_loss
+
+
 class MindLMConfig(PretrainedConfig):
     """MindLM配置"""
     model_type = "mindlm"
@@ -505,6 +580,23 @@ class MindLMConfig(PretrainedConfig):
         norm_eps: float = 1e-6,           # RMSNorm 的 epsilon，防止除零
         hidden_dim: int = None,           # FFN 隐藏维度，None 时自动计算为 int(2*4*dim/3)
         multiple_of: int = 256,           # FFN hidden_dim 对齐到此值的倍数，提高硬件利用率
+        # ========== MoE FFN ==========
+        use_moe: bool = False,
+        first_k_dense_replace: int = 0,
+        moe_layer_freq: int = 1,
+        n_routed_experts: int = 8,
+        num_experts_per_tok: int = 2,
+        n_shared_experts: int = 1,
+        moe_intermediate_size: int = None,
+        shared_expert_intermediate_size: int = None,
+        scoring_func: str = 'softmax',
+        norm_topk_prob: bool = True,
+        routed_scaling_factor: float = 1.0,
+        router_bias: bool = False,
+        router_dtype: str = 'float32',
+        aux_loss_alpha: float = 0.001,
+        seq_aux: bool = True,
+        drop_tokens: bool = False,
         # ========== 混合注意力架构 ==========
         use_linear_attn: bool = True,     # 是否启用混合注意力（False 则全部用标准 Attention）
         layer_types: List[str] = None,    # 每层的注意力类型列表，如 ["linear_attention","attention",...]
@@ -531,6 +623,22 @@ class MindLMConfig(PretrainedConfig):
         self.norm_eps = norm_eps          # RMSNorm epsilon
         self.hidden_dim = hidden_dim      # FFN 隐藏维度
         self.multiple_of = multiple_of    # FFN 维度对齐基数
+        self.use_moe = use_moe
+        self.first_k_dense_replace = first_k_dense_replace
+        self.moe_layer_freq = moe_layer_freq
+        self.n_routed_experts = n_routed_experts
+        self.num_experts_per_tok = num_experts_per_tok
+        self.n_shared_experts = n_shared_experts
+        self.moe_intermediate_size = moe_intermediate_size
+        self.shared_expert_intermediate_size = shared_expert_intermediate_size
+        self.scoring_func = scoring_func
+        self.norm_topk_prob = norm_topk_prob
+        self.routed_scaling_factor = routed_scaling_factor
+        self.router_bias = router_bias
+        self.router_dtype = router_dtype
+        self.aux_loss_alpha = aux_loss_alpha
+        self.seq_aux = seq_aux
+        self.drop_tokens = drop_tokens
 
         # 混合注意力架构
         self.use_linear_attn = use_linear_attn      # 是否启用混合注意力
@@ -570,6 +678,29 @@ class MindLMConfig(PretrainedConfig):
         invalid_layer_types = set(self.layer_types) - {"attention", "linear_attention"}
         if invalid_layer_types:
             raise ValueError(f"Unsupported layer types: {sorted(invalid_layer_types)}")
+        if use_moe:
+            for name in ('n_routed_experts', 'num_experts_per_tok', 'moe_layer_freq', 'moe_intermediate_size'):
+                value = getattr(self, name)
+                if type(value) is not int or value < 1:
+                    raise ValueError(f"{name} must be a positive integer for MoE")
+            if num_experts_per_tok > n_routed_experts:
+                raise ValueError("num_experts_per_tok cannot exceed n_routed_experts")
+            if type(first_k_dense_replace) is not int or not 0 <= first_k_dense_replace < n_layers:
+                raise ValueError("first_k_dense_replace must be between 0 and n_layers - 1")
+            if type(n_shared_experts) is not int or n_shared_experts not in (0, 1):
+                raise ValueError("n_shared_experts must be 0 or 1")
+            if n_shared_experts and (type(shared_expert_intermediate_size) is not int or shared_expert_intermediate_size < 1):
+                raise ValueError("shared_expert_intermediate_size must be a positive integer")
+            if scoring_func != 'softmax':
+                raise ValueError("scoring_func='softmax' is required")
+            if router_dtype != 'float32' or router_bias:
+                raise ValueError("MoE requires router_dtype='float32' and router_bias=False")
+            if drop_tokens:
+                raise ValueError("Only dropless MoE (drop_tokens=False) is supported")
+            if not math.isfinite(routed_scaling_factor) or routed_scaling_factor <= 0:
+                raise ValueError("routed_scaling_factor must be finite and positive")
+            if not math.isfinite(aux_loss_alpha) or aux_loss_alpha < 0:
+                raise ValueError("aux_loss_alpha must be finite and nonnegative")
 
 class TransformerBlock(nn.Module):
     """MindLM Transformer块"""
@@ -592,14 +723,14 @@ class TransformerBlock(nn.Module):
         self.attention_norm = RMSNorm(args.dim, eps=args.norm_eps)
         self.ffn_norm = RMSNorm(args.dim, eps=args.norm_eps)
 
-        self.feed_forward = FeedForward(
-            dim=args.dim,
-            hidden_dim=args.hidden_dim,
-            multiple_of=args.multiple_of,
-            dropout=args.dropout,
-        )
+        self.use_moe = (args.use_moe and layer_id >= args.first_k_dense_replace
+                        and (layer_id - args.first_k_dense_replace) % args.moe_layer_freq == 0)
+        self.feed_forward = (MOEFeedForward(args) if self.use_moe else FeedForward(
+            dim=args.dim, hidden_dim=args.hidden_dim,
+            multiple_of=args.multiple_of, dropout=args.dropout,
+        ))
 
-    def _block_forward(self, x, pos_cis, past_key_value=None, use_cache=False):
+    def _block_forward(self, x, pos_cis, past_key_value=None, use_cache=False, return_aux_loss=False):
         """整块前向（attention + FFN），用于 gradient checkpointing。"""
         attn_output = self.attention(self.attention_norm(x),
                                      pos_cis if self.use_pos_cis else None,
@@ -610,13 +741,19 @@ class TransformerBlock(nn.Module):
             present = None
         h = x + attn_output
         ffn_input = self.ffn_norm(h)
-        return h + self.feed_forward(ffn_input), present
+        if self.use_moe:
+            ffn_output, aux_loss = self.feed_forward(ffn_input)
+        else:
+            ffn_output, aux_loss = self.feed_forward(ffn_input), None
+        result = h + ffn_output
+        return (result, present, aux_loss) if return_aux_loss else (result, present)
 
-    def forward(self, x, pos_cis=None, past_key_value=None, use_cache=False):
+    def forward(self, x, pos_cis=None, past_key_value=None, use_cache=False, return_aux_loss=False):
         gc = self.args.gradient_checkpointing
         if self.training and (gc == 'all' or (gc == 'linear_attn' and self.layer_type == "linear_attention")):
-            return cp.checkpoint(self._block_forward, x, pos_cis, use_reentrant=False)
-        return self._block_forward(x, pos_cis, past_key_value, use_cache)
+            return cp.checkpoint(self._block_forward, x, pos_cis, None, False, return_aux_loss,
+                                 use_reentrant=False)
+        return self._block_forward(x, pos_cis, past_key_value, use_cache, return_aux_loss)
 
 class MindLM(PreTrainedModel, GenerationMixin):
     """MindLM主模型"""
@@ -752,13 +889,18 @@ class MindLM(PreTrainedModel, GenerationMixin):
             pos_cis = self.pos_cis[past_length:total_length]
 
         presents = []
+        auxiliary_losses = []
         for index, layer in enumerate(self.layers):
             past = past_key_values.layers[index] if past_key_values is not None else None
-            h, present = layer(h, pos_cis, past_key_value=past, use_cache=use_cache)
+            h, present, layer_aux_loss = layer(h, pos_cis, past_key_value=past,
+                                               use_cache=use_cache, return_aux_loss=True)
+            if layer_aux_loss is not None:
+                auxiliary_losses.append(layer_aux_loss)
             if use_cache:
                 presents.append(present)
 
         h = self.norm(h)
+        aux_loss = torch.stack(auxiliary_losses).mean() if auxiliary_losses else None
 
         logits = self.output(h) if return_logits else None
         loss = None
@@ -768,6 +910,8 @@ class MindLM(PreTrainedModel, GenerationMixin):
                 labels.reshape(-1),
                 ignore_index=-100,
             )
+            if aux_loss is not None:
+                loss = loss + aux_loss
 
         return MindLMCausalLMOutputWithPast(
             loss=loss,
@@ -776,6 +920,7 @@ class MindLM(PreTrainedModel, GenerationMixin):
             hidden_states=None,
             attentions=None,
             last_hidden_state=h if not return_logits else None,
+            aux_loss=aux_loss,
         )
 
     @staticmethod

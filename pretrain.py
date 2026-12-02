@@ -36,6 +36,7 @@ from dataset import PackedPretrainDataset, StreamingPretrainDataset
 from mindlm.modeling_mindlm import MindLM
 from mindlm.config import SUPPORTED_CONFIGS
 from training_utils import (
+    MOE_CONFIG_FIELDS,
     build_model_config,
     extract_model_state,
     masked_lm_head_loss,
@@ -484,10 +485,10 @@ def autocast_context(device, dtype):
 
 
 def forward_loss(model, input_ids, targets, loss_mask, chunk_tokens):
-    """Run the model and compute chunked masked CE without materializing logits."""
+    """Return summed supervised CE plus token-weighted MoE auxiliary loss."""
 
     output = model(input_ids=input_ids, return_logits=False)
-    return masked_lm_head_loss(
+    loss = masked_lm_head_loss(
         model.output,
         output.last_hidden_state,
         targets,
@@ -495,6 +496,11 @@ def forward_loss(model, input_ids, targets, loss_mask, chunk_tokens):
         chunk_tokens=chunk_tokens,
         reduction="sum",
     )
+    if output.aux_loss is not None:
+        # Gradients are normalized by supervised tokens after accumulation.
+        # A zero-supervision DDP participant must contribute no auxiliary loss.
+        loss = loss + loss_mask.float().sum() * output.aux_loss
+    return loss
 
 
 class ModelWithLoss(torch.nn.Module):
@@ -657,6 +663,9 @@ def _resume_config_signature(config):
     signature = dict(config)
     for key in MUTABLE_CONFIG_KEYS:
         signature.pop(key, None)
+    if not signature.get("use_moe", False):
+        for key in MOE_CONFIG_FIELDS:
+            signature.pop(key, None)
     return signature
 
 
@@ -957,6 +966,7 @@ class PackedPretrainTrainer:
                 self.loss_model,
                 device_ids=[self.device.index] if self.device.type == "cuda" else None,
                 broadcast_buffers=False,
+                find_unused_parameters=self.model_config.use_moe,
             )
             seed_everything(args.seed + self.rank, self.device)
         if checkpoint_metadata is not None:
