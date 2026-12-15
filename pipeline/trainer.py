@@ -555,97 +555,159 @@ def commit_distributed_checkpoint(
     commit_dir = root / commit_name
     failure: list[Optional[str]] = [None]
 
-    try:
-        if zero_stage == 1:
-            optimizer.consolidate_state_dict(to=0)
+    tmp_dir: Optional[Path] = None
+    rank_states: Optional[list[Any]] = None
+    shard_checksums: dict[str, str] = {}
+    optimizer_shards: dict[int, str] = {}
 
+    if zero_stage == 1:
+        tmp_dir_info: list[Optional[str]] = [None, None]
+        if rank == 0:
+            try:
+                root.mkdir(parents=True, exist_ok=True)
+                tmp_dir_info[0] = tempfile.mkdtemp(prefix=f".{commit_name}.", suffix=".tmp", dir=root)
+            except Exception as exc:
+                tmp_dir_info[1] = f"{type(exc).__name__}: {exc}"
+        if world_size > 1:
+            dist.broadcast_object_list(tmp_dir_info, src=0)
+        if tmp_dir_info[1] is not None:
+            raise RuntimeError(f"distributed checkpoint commit failed: {tmp_dir_info[1]}")
+        assert tmp_dir_info[0] is not None
+        tmp_dir = Path(tmp_dir_info[0])
+
+        shard_name = f"optim_rank{rank:04d}.pt"
+        shard_sha: Optional[str] = None
+        local_error: Optional[str] = None
+        try:
+            shard_sha = _write_torch_file_fsync(tmp_dir / shard_name, optimizer.optim.state_dict())
+        except Exception as exc:
+            local_error = f"{type(exc).__name__}: {exc}"
+
+        local_entry = {
+            "rank": rank,
+            "rank_state": dict(rank_state),
+            "shard_name": shard_name,
+            "shard_sha": shard_sha,
+            "error": local_error,
+        }
+        gathered: Optional[list[Any]] = [None] * world_size if rank == 0 else None
+        if world_size > 1:
+            dist.gather_object(local_entry, gathered, dst=0)
+        else:
+            assert gathered is not None
+            gathered[0] = local_entry
+
+        if rank == 0:
+            assert gathered is not None
+            errors = [
+                f"rank {entry['rank']}: {entry['error']}"
+                for entry in gathered
+                if entry["error"] is not None
+            ]
+            if errors:
+                failure[0] = "; ".join(errors)
+                if tmp_dir.exists():
+                    shutil.rmtree(tmp_dir, ignore_errors=True)
+            else:
+                rank_states = [entry["rank_state"] for entry in gathered]
+                for entry in gathered:
+                    r = int(entry["rank"])
+                    name = str(entry["shard_name"])
+                    sha = str(entry["shard_sha"])
+                    shard_checksums[name] = sha
+                    optimizer_shards[r] = name
+    else:
         rank_states = [None] * world_size if rank == 0 else None
         if world_size > 1:
             dist.gather_object(dict(rank_state), rank_states, dst=0)
         else:
+            assert rank_states is not None
             rank_states[0] = dict(rank_state)
 
-        if rank == 0:
-            root.mkdir(parents=True, exist_ok=True)
-            tmp_dir = Path(tempfile.mkdtemp(prefix=f".{commit_name}.", suffix=".tmp", dir=root))
-            try:
-                unwrapped = model.module if hasattr(model, "module") else model
-                unwrapped = unwrapped._orig_mod if hasattr(unwrapped, "_orig_mod") else unwrapped
-                weights_sha = _write_torch_file_fsync(tmp_dir / "weights.pt", unwrapped.state_dict())
-                train_state = {
-                    "format_version": CHECKPOINT_FORMAT_VERSION,
-                    "optimizer": optimizer.state_dict(),
-                    "scaler": scaler.state_dict(),
-                    "model_config": model_config.to_dict(),
-                    "contract": dict(training_contract),
-                    "rank_states": rank_states,
-                    "global_update": int(global_update),
-                    "epoch": int(epoch),
-                    "epoch_complete": bool(epoch_complete),
-                    "training_stage": training_stage,
-                    "wandb_run_id": wandb_run_id,
-                    "extra_metadata": dict(extra_metadata or {}),
-                }
-                state_sha = _write_torch_file_fsync(tmp_dir / "train_state.pt", train_state)
-                checksums = {
-                    "weights.pt": weights_sha,
-                    "train_state.pt": state_sha,
-                }
-                checksums_path = write_json_atomic(tmp_dir / "checksums.json", checksums)
-                checksums_sha = sha256_file(checksums_path)
-                manifest = {
-                    "format_version": CHECKPOINT_FORMAT_VERSION,
-                    "committed": True,
-                    "commit_dir": commit_name,
-                    "global_update": int(global_update),
-                    "epoch": int(epoch),
-                    "epoch_complete": bool(epoch_complete),
-                    "training_stage": training_stage,
-                    "contract_sha256": sha256_json(training_contract),
-                    "checksums_sha256": checksums_sha,
-                    "wandb_run_id": wandb_run_id,
-                }
+    if rank == 0 and failure[0] is None:
+        try:
+            if tmp_dir is None:
+                root.mkdir(parents=True, exist_ok=True)
+                tmp_dir = Path(tempfile.mkdtemp(prefix=f".{commit_name}.", suffix=".tmp", dir=root))
+            unwrapped = model.module if hasattr(model, "module") else model
+            unwrapped = unwrapped._orig_mod if hasattr(unwrapped, "_orig_mod") else unwrapped
+            weights_sha = _write_torch_file_fsync(tmp_dir / "weights.pt", unwrapped.state_dict())
+            train_state: dict[str, Any] = {
+                "format_version": CHECKPOINT_FORMAT_VERSION,
+                "optimizer": None if zero_stage == 1 else optimizer.state_dict(),
+                "optimizer_sharded": zero_stage == 1,
+                "scaler": scaler.state_dict(),
+                "model_config": model_config.to_dict(),
+                "contract": dict(training_contract),
+                "rank_states": rank_states,
+                "global_update": int(global_update),
+                "epoch": int(epoch),
+                "epoch_complete": bool(epoch_complete),
+                "training_stage": training_stage,
+                "wandb_run_id": wandb_run_id,
+                "extra_metadata": dict(extra_metadata or {}),
+            }
+            if zero_stage == 1:
+                train_state["optimizer_world_size"] = world_size
+                train_state["optimizer_shards"] = optimizer_shards
+            state_sha = _write_torch_file_fsync(tmp_dir / "train_state.pt", train_state)
+            checksums = {
+                "weights.pt": weights_sha,
+                "train_state.pt": state_sha,
+                **shard_checksums,
+            }
+            checksums_path = write_json_atomic(tmp_dir / "checksums.json", checksums)
+            checksums_sha = sha256_file(checksums_path)
+            manifest = {
+                "format_version": CHECKPOINT_FORMAT_VERSION,
+                "committed": True,
+                "commit_dir": commit_name,
+                "global_update": int(global_update),
+                "epoch": int(epoch),
+                "epoch_complete": bool(epoch_complete),
+                "training_stage": training_stage,
+                "contract_sha256": sha256_json(training_contract),
+                "checksums_sha256": checksums_sha,
+                "wandb_run_id": wandb_run_id,
+            }
+            write_json_atomic(tmp_dir / "COMMIT_MANIFEST.json", manifest)
+            fsync_directory(tmp_dir)
+
+            # Never overwrite an existing committed directory in place.
+            if commit_dir.exists():
+                # If same update is re-committed (e.g. final boundary), place alongside with unique suffix.
+                suffix = 1
+                while (root / f"{commit_name}_r{suffix}").exists():
+                    suffix += 1
+                commit_name = f"{commit_name}_r{suffix}"
+                commit_dir = root / commit_name
+                manifest["commit_dir"] = commit_name
                 write_json_atomic(tmp_dir / "COMMIT_MANIFEST.json", manifest)
                 fsync_directory(tmp_dir)
 
-                # Never overwrite an existing committed directory in place.
-                if commit_dir.exists():
-                    # If same update is re-committed (e.g. final boundary), place alongside with unique suffix.
-                    suffix = 1
-                    while (root / f"{commit_name}_r{suffix}").exists():
-                        suffix += 1
-                    commit_name = f"{commit_name}_r{suffix}"
-                    commit_dir = root / commit_name
-                    manifest["commit_dir"] = commit_name
-                    write_json_atomic(tmp_dir / "COMMIT_MANIFEST.json", manifest)
-                    fsync_directory(tmp_dir)
+            os.replace(tmp_dir, commit_dir)
+            fsync_directory(root)
+            # Verify committed directory before advancing LATEST.json.
+            verify_committed_checkpoint_dir(commit_dir)
+            write_json_atomic(
+                root / "LATEST.json",
+                {
+                    "commit_dir": commit_name,
+                    "global_update": int(global_update),
+                    "epoch": int(epoch),
+                    "contract_sha256": manifest["contract_sha256"],
+                },
+            )
+            fsync_directory(root)
+        except Exception as exc:
+            failure[0] = f"{type(exc).__name__}: {exc}"
+            if tmp_dir is not None and tmp_dir.exists():
+                shutil.rmtree(tmp_dir, ignore_errors=True)
 
-                os.replace(tmp_dir, commit_dir)
-                fsync_directory(root)
-                # Verify committed directory before advancing LATEST.json.
-                verify_committed_checkpoint_dir(commit_dir)
-                write_json_atomic(
-                    root / "LATEST.json",
-                    {
-                        "commit_dir": commit_name,
-                        "global_update": int(global_update),
-                        "epoch": int(epoch),
-                        "contract_sha256": manifest["contract_sha256"],
-                    },
-                )
-                fsync_directory(root)
-            except Exception as exc:
-                failure[0] = f"{type(exc).__name__}: {exc}"
-                if tmp_dir.exists():
-                    shutil.rmtree(tmp_dir, ignore_errors=True)
-
-        if world_size > 1:
-            dist.broadcast_object_list(failure, src=0)
-        if failure[0] is not None:
-            raise RuntimeError(f"distributed checkpoint commit failed: {failure[0]}")
-    finally:
-        if zero_stage == 1 and hasattr(optimizer, "_all_state_dicts"):
-            optimizer._all_state_dicts.clear()
+    if world_size > 1:
+        dist.broadcast_object_list(failure, src=0)
+    if failure[0] is not None:
+        raise RuntimeError(f"distributed checkpoint commit failed: {failure[0]}")
 
     return commit_dir
 
@@ -789,6 +851,7 @@ class IndexedPipelineTrainer:
         self.model = MindLM(self.model_config)
         self.parent_checkpoint: Optional[str] = None
         loaded_train_state: Optional[dict[str, Any]] = None
+        ckpt_dir: Optional[Path] = None
 
         if resume_from is not None:
             ckpt_dir = Path(resume_from)
@@ -844,9 +907,28 @@ class IndexedPipelineTrainer:
         self.wandb_run_id = self.cfg.wandb_run_id
 
         if loaded_train_state is not None:
-            self.optimizer.load_state_dict(loaded_train_state["optimizer"])
             if self.cfg.zero_stage == 1:
+                if loaded_train_state.get("optimizer_sharded") is not True:
+                    raise ValueError("strict resume with zero_stage=1 requires a sharded optimizer checkpoint")
+                if loaded_train_state.get("optimizer_world_size") != self.world_size:
+                    raise ValueError(
+                        f"sharded optimizer world_size mismatch: checkpoint has "
+                        f"{loaded_train_state.get('optimizer_world_size')}, current world_size is {self.world_size}"
+                    )
+                shards = loaded_train_state.get("optimizer_shards")
+                if not isinstance(shards, Mapping):
+                    raise ValueError("sharded optimizer checkpoint missing optimizer_shards mapping")
+                shard_name = shards.get(self.rank)
+                if shard_name is None:
+                    shard_name = shards.get(str(self.rank))
+                if not shard_name:
+                    raise ValueError(f"sharded optimizer checkpoint missing shard for rank {self.rank}")
+                assert ckpt_dir is not None
+                shard_state = torch.load(ckpt_dir / shard_name, map_location="cpu", weights_only=False)
+                self.optimizer.optim.load_state_dict(shard_state)
                 self.optimizer.state.clear()
+            else:
+                self.optimizer.load_state_dict(loaded_train_state["optimizer"])
             _align_optimizer_state_devices(self.optimizer, self.device, self.cfg.zero_stage)
             self.scaler.load_state_dict(loaded_train_state["scaler"])
             self.epoch = int(loaded_train_state["epoch"])

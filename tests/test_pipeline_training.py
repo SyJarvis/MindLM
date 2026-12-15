@@ -282,6 +282,22 @@ def _ddp_resume_and_eof_worker(rank: int, world_size: int, directory: str, zero_
         dist.barrier()
         latest_ckpt = resolve_latest_checkpoint(root / "run_resumed" / "checkpoints")
         assert latest_ckpt is not None
+        if rank == 0:
+            checksums = json.loads((latest_ckpt / "checksums.json").read_text(encoding="utf-8"))
+            train_state = torch.load(latest_ckpt / "train_state.pt", map_location="cpu", weights_only=False)
+            if zero_stage == 1:
+                for r in range(world_size):
+                    shard_name = f"optim_rank{r:04d}.pt"
+                    assert (latest_ckpt / shard_name).is_file(), shard_name
+                    assert shard_name in checksums, shard_name
+                assert train_state["optimizer"] is None
+                assert train_state["optimizer_sharded"] is True
+                assert train_state["optimizer_world_size"] == world_size
+                assert train_state["optimizer_shards"] == {r: f"optim_rank{r:04d}.pt" for r in range(world_size)}
+            else:
+                assert train_state["optimizer"] is not None
+                assert train_state["optimizer_sharded"] is False
+        dist.barrier()
 
         # Run B part 2: strict resume to update 5.
         with JsonlIndexedBackend(idx_dir) as backend_b2:
@@ -311,6 +327,24 @@ def _ddp_resume_and_eof_worker(rank: int, world_size: int, directory: str, zero_
 
         for k in weights_a:
             torch.testing.assert_close(weights_b[k], weights_a[k], atol=1e-5, rtol=1e-4, msg=k)
+        dist.barrier()
+
+        if rank == 0 and zero_stage == 1:
+            shard1 = latest_ckpt / "optim_rank0001.pt"
+            shard1.write_bytes(shard1.read_bytes()[:16])
+            try:
+                verify_committed_checkpoint_dir(latest_ckpt)
+            except ValueError as err:
+                assert "corrupted checkpoint file optim_rank0001.pt" in str(err), str(err)
+            else:
+                raise AssertionError("expected corrupted optim_rank0001.pt to be rejected")
+            shard1.unlink()
+            try:
+                verify_committed_checkpoint_dir(latest_ckpt)
+            except ValueError as err:
+                assert "missing checkpoint file optim_rank0001.pt" in str(err), str(err)
+            else:
+                raise AssertionError("expected missing optim_rank0001.pt to be rejected")
         dist.barrier()
     finally:
         dist.destroy_process_group()
