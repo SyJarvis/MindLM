@@ -1045,7 +1045,9 @@ class IndexedPipelineTrainer:
         input_ids = batch["input_ids"].to(self.device, non_blocking=True)
         targets = batch["targets"].to(self.device, non_blocking=True)
         loss_mask = batch["loss_mask"].to(self.device, non_blocking=True)
-        sync_ctx = nullcontext() if (sync_grads or self.world_size == 1) else self.loss_module.no_sync()
+        # Under ZeRO-1 with gradient_as_bucket_view=True, no_sync() allocates a second full grad buffer.
+        use_no_sync = self.world_size > 1 and not sync_grads and self.cfg.zero_stage != 1
+        sync_ctx = self.loss_module.no_sync() if use_no_sync else nullcontext()
         amp_ctx = (
             torch.amp.autocast(device_type=self.device.type, dtype=self.amp_dtype)
             if self.use_autocast
