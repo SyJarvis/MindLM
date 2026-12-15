@@ -38,6 +38,7 @@ def add_generation_arguments(parser, max_new_tokens=256):
     parser.add_argument("--max_new_tokens", type=int, default=max_new_tokens)
     parser.add_argument("--temperature", type=float, default=0.7)
     parser.add_argument("--top_k", type=int, default=8)
+    parser.add_argument("--top_p", type=float, default=1.0)
     parser.add_argument("--greedy", action="store_true")
     parser.add_argument("--seed", type=int, default=1337)
 
@@ -51,9 +52,38 @@ def load_model(args):
 
     tokenizer_path = default_tokenizer_path(args.tokenizer_path)
     tokenizer = AutoTokenizer.from_pretrained(tokenizer_path, local_files_only=True)
-    checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
-    state = extract_model_state(checkpoint)
-    saved_config = checkpoint.get("config")
+    ckpt_path = Path(args.checkpoint)
+    if ckpt_path.is_dir() and (ckpt_path / "weights.pt").is_file():
+        ckpt_path = ckpt_path / "weights.pt"
+    checkpoint = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+    if isinstance(checkpoint, dict) and "model" in checkpoint:
+        state = extract_model_state(checkpoint)
+        saved_config = checkpoint.get("config")
+        meta_step = checkpoint.get("step")
+        meta_epoch = checkpoint.get("epoch")
+        meta_stage = checkpoint.get("training_stage")
+    elif isinstance(checkpoint, dict) and checkpoint and all(isinstance(v, torch.Tensor) for v in checkpoint.values()):
+        state = dict(checkpoint)
+        saved_config = None
+        meta_step = meta_epoch = meta_stage = None
+        manifest_path = ckpt_path.parent / "COMMIT_MANIFEST.json"
+        if manifest_path.is_file():
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            meta_step = manifest.get("global_update")
+            meta_epoch = manifest.get("epoch")
+        contract_path = ckpt_path.parent.parent.parent / "training_contract.json"
+        if contract_path.is_file():
+            contract = json.loads(contract_path.read_text(encoding="utf-8"))
+            inner = contract.get("contract", contract) if isinstance(contract, dict) else {}
+            if isinstance(inner, dict):
+                saved_config = inner.get("model_config")
+                meta_stage = inner.get("task")
+    else:
+        state = extract_model_state(checkpoint)
+        saved_config = checkpoint.get("config")
+        meta_step = checkpoint.get("step")
+        meta_epoch = checkpoint.get("epoch")
+        meta_stage = checkpoint.get("training_stage")
     if saved_config is not None and not isinstance(saved_config, dict):
         raise ValueError("checkpoint config must be a dictionary")
     config = MindLMConfig(**saved_config) if saved_config is not None else build_model_config(args.config, tokenizer)
@@ -69,8 +99,8 @@ def load_model(args):
     model.load_state_dict(state, strict=True)
     # Module.float() preserves complex RoPE buffers, unlike to(dtype=float32).
     model = model.float().to(args.device).eval()
-    metadata = {key: checkpoint.get(key) for key in ("step", "epoch", "training_stage")}
-    metadata.update(checkpoint=str(args.checkpoint), tokenizer_path=tokenizer_path,
+    metadata = {"step": meta_step, "epoch": meta_epoch, "training_stage": meta_stage}
+    metadata.update(checkpoint=str(ckpt_path), tokenizer_path=tokenizer_path,
                     config=config.to_dict(), config_source="checkpoint" if saved_config is not None else args.config,
                     device=str(args.device))
     return model, tokenizer, metadata
@@ -99,8 +129,11 @@ def render_chat(tokenizer, messages, tools=None):
 def generate_text(model, tokenizer, prompt, args, *, seed=None, skip_special_tokens=True):
     """Return only the continuation, with EOS measured from generated token ids."""
     import torch
+    top_p = getattr(args, "top_p", 1.0)
     if args.max_new_tokens < 1 or args.top_k < 0 or not math.isfinite(args.temperature) or args.temperature < 0:
         raise ValueError("max_new_tokens must be positive; top_k and temperature must be non-negative")
+    if not math.isfinite(top_p) or not (0.0 < top_p <= 1.0):
+        raise ValueError("top_p must be in (0, 1]")
     inputs = tokenizer(prompt, add_special_tokens=False, return_tensors="pt")["input_ids"].to(args.device)
     if inputs.ndim != 2 or inputs.shape[0] != 1 or inputs.shape[1] == 0:
         raise ValueError("prompt must encode to one non-empty sequence")
@@ -116,12 +149,15 @@ def generate_text(model, tokenizer, prompt, args, *, seed=None, skip_special_tok
         with torch.random.fork_rng(devices=cuda_devices):
             torch.manual_seed(args.seed if seed is None else seed)
             with inference_context(device):
-                output = model.generate(
+                do_sample = not args.greedy and args.temperature > 0
+                gen_kwargs = dict(
                     input_ids=inputs, max_new_tokens=budget,
                     eos_token_id=tokenizer.eos_token_id, pad_token_id=tokenizer.pad_token_id,
-                    do_sample=not args.greedy and args.temperature > 0,
-                    temperature=args.temperature, top_k=args.top_k, use_cache=True,
+                    do_sample=do_sample, use_cache=True,
                 )
+                if do_sample:
+                    gen_kwargs.update(temperature=args.temperature, top_k=args.top_k, top_p=top_p)
+                output = model.generate(**gen_kwargs)
             new_ids = output[0, prompt_tokens:].tolist()
     eos = tokenizer.eos_token_id
     eos_ids = set(eos) if isinstance(eos, (list, tuple)) else {eos} if eos is not None else set()
