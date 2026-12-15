@@ -209,6 +209,22 @@ def build_pipeline_optimizer(
     return optim.AdamW(groups, lr=learning_rate, betas=betas, fused=use_fused)
 
 
+def _align_optimizer_state_devices(
+    optimizer: optim.Optimizer,
+    device: torch.device,
+    zero_stage: int,
+) -> None:
+    """Move loaded AdamW scalar step tensors onto CUDA for fused=True resume compatibility."""
+    if device.type != "cuda":
+        return
+    inner_state = optimizer.optim.state if zero_stage == 1 else optimizer.state
+    for entry in inner_state.values():
+        if isinstance(entry, dict):
+            step = entry.get("step")
+            if isinstance(step, torch.Tensor) and step.device != device:
+                entry["step"] = step.to(device=device)
+
+
 def compute_summed_loss(
     model: MindLM,
     input_ids: torch.Tensor,
@@ -831,6 +847,7 @@ class IndexedPipelineTrainer:
             self.optimizer.load_state_dict(loaded_train_state["optimizer"])
             if self.cfg.zero_stage == 1:
                 self.optimizer.state.clear()
+            _align_optimizer_state_devices(self.optimizer, self.device, self.cfg.zero_stage)
             self.scaler.load_state_dict(loaded_train_state["scaler"])
             self.epoch = int(loaded_train_state["epoch"])
             self.global_update = int(loaded_train_state["global_update"])

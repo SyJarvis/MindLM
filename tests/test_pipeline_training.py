@@ -30,6 +30,7 @@ from pipeline.trainer import (
     IndexedPipelineTrainer,
     PipelineLossModule,
     TrainerConfig,
+    _align_optimizer_state_devices,
     commit_distributed_checkpoint,
     resolve_latest_checkpoint,
     verify_committed_checkpoint_dir,
@@ -592,6 +593,42 @@ class PipelineTrainingTest(unittest.TestCase):
                 weights_file.write_bytes(weights_file.read_bytes()[:64])
                 with self.assertRaisesRegex(ValueError, "corrupted checkpoint file"):
                     verify_committed_checkpoint_dir(ckpt_dir)
+
+    def test_align_optimizer_state_devices_moves_step_to_cuda(self):
+        """Verify _align_optimizer_state_devices moves CPU AdamW step tensors to CUDA for ZeRO-0 and ZeRO-1."""
+        class _TrackingStepTensor(torch.Tensor):
+            @staticmethod
+            def __new__(cls):
+                t = torch.Tensor._make_subclass(cls, torch.tensor(3.0))
+                t.moved_to = None
+                return t
+
+            def to(self, *args, **kwargs):
+                self.moved_to = kwargs.get("device", args[0] if args else None)
+                return self
+
+        fake_cuda = types.SimpleNamespace(type="cuda")
+
+        # ZeRO-0: moves optimizer.state[p]["step"] to CUDA.
+        step0 = _TrackingStepTensor()
+        opt0 = types.SimpleNamespace(state={"p0": {"step": step0, "exp_avg": torch.zeros(2)}})
+        _align_optimizer_state_devices(opt0, fake_cuda, zero_stage=0)
+        self.assertIs(step0.moved_to, fake_cuda)
+
+        # ZeRO-1: moves optimizer.optim.state[p]["step"] to CUDA.
+        step1 = _TrackingStepTensor()
+        opt1 = types.SimpleNamespace(
+            state={},
+            optim=types.SimpleNamespace(state={"p0": {"step": step1, "exp_avg": torch.zeros(2)}}),
+        )
+        _align_optimizer_state_devices(opt1, fake_cuda, zero_stage=1)
+        self.assertIs(step1.moved_to, fake_cuda)
+
+        # CPU device: leaves step tensor untouched.
+        step_cpu = _TrackingStepTensor()
+        opt_cpu = types.SimpleNamespace(state={"p0": {"step": step_cpu}})
+        _align_optimizer_state_devices(opt_cpu, torch.device("cpu"), zero_stage=0)
+        self.assertIsNone(step_cpu.moved_to)
 
     def test_evaluation_reports_none_for_zero_token_domain_and_preserves_rng(self):
         with tempfile.TemporaryDirectory() as tmp:
