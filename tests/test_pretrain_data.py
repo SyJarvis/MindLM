@@ -286,5 +286,66 @@ class PackedPretrainDatasetTest(unittest.TestCase):
         self.assertEqual(loss_mask.tolist(), [1, 1, 1, 1])
 
 
+class QwenPretrainTokenTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from transformers import AutoTokenizer
+        cls.tokenizer = AutoTokenizer.from_pretrained(
+            Path(__file__).resolve().parents[1] / "tokenizers/qwen3_tokenizer",
+            local_files_only=True,
+        )
+
+    def test_document_boundary_is_not_chat_eos_and_override_remains_explicit(self):
+        from data_process.pretrain_stream import resolve_boundary_token
+        tokenizer = self.tokenizer
+        token, token_id = resolve_boundary_token(tokenizer)
+        self.assertEqual(token, "<|endoftext|>")
+        self.assertNotEqual(token_id, tokenizer.eos_token_id)
+        self.assertEqual(resolve_boundary_token(tokenizer, "<|im_end|>"),
+                         (tokenizer.eos_token, tokenizer.eos_token_id))
+        with self.assertRaises(ValueError):
+            resolve_boundary_token(tokenizer, "<|missing_document_boundary|>")
+
+    def test_config_uses_qwen_ids_without_overwriting_chat_eos(self):
+        from training_utils import build_model_config
+        tokenizer = self.tokenizer
+        config = build_model_config("mindlm_0.3b", tokenizer)
+        self.assertEqual(config.vocab_size, len(tokenizer))
+        self.assertEqual(config.eos_token_id, tokenizer.eos_token_id)
+        self.assertEqual(config.pad_token_id, tokenizer.pad_token_id)
+        self.assertEqual(config.bos_token_id, tokenizer.convert_tokens_to_ids("<|endoftext|>"))
+        self.assertGreater(config.vocab_size, 65536)
+
+    def test_real_qwen_offline_online_uint32_records_and_no_duplicate_boundary(self):
+        from data_process.pretrain_stream import resolve_boundary_token
+        tokenizer = self.tokenizer
+        boundary, boundary_id = resolve_boundary_token(tokenizer)
+        ids = tokenizer("Hello world", add_special_tokens=False)["input_ids"]
+        packer = StreamPacker(3, len(tokenizer), boundary_id)
+        packer.append(ids + [boundary_id])
+        self.assertEqual(packer.stats["boundary_appended"], 0)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            corpus = root / "input.jsonl"
+            corpus.write_text("".join(json.dumps({"text": f"Document {i}: Hello 中文 world " * 4}) + "\n"
+                                      for i in range(40)))
+            args = pack_pretrain.parse_args([
+                "--input_jsonl", str(corpus), "--output_dir", str(root / "packed"),
+                "--max_seq_len", "7", "--heldout_ppm", "500000", "--shuffle_window", "3",
+            ])
+            self.assertEqual(Path(args.tokenizer_path).name, "qwen3_tokenizer")
+            with contextlib.redirect_stdout(io.StringIO()):
+                manifest = pack_pretrain.prepare(args)
+            for split in ("train", "heldout"):
+                offline = PackedPretrainDataset(root / "packed" / split, 7, len(tokenizer), boundary)
+                online = StreamingPretrainDataset(corpus, tokenizer, max_length=7, split=split,
+                                                  heldout_ppm=500000, window_rows=3)
+                self.assertEqual(materialize(offline), materialize(online))
+                self.assertEqual(manifest["splits"][split]["boundary_token_id"], boundary_id)
+                self.assertEqual(np.dtype(manifest["splits"][split]["dtype"]), np.dtype("uint32"))
+            direct = StreamingPretrainLoader(corpus, tokenizer, seq_len=7)
+            self.assertEqual(direct.boundary_token_id, boundary_id)
+
+
 if __name__ == "__main__":
     unittest.main()

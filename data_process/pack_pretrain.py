@@ -14,7 +14,7 @@ from data_process.pretrain_stream import StreamingPretrainLoader, resolve_bounda
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_INPUT_JSONL = "data/pretrain_t2t.jsonl"
-DEFAULT_TOKENIZER_PATH = REPOSITORY_ROOT / "tokenizers" / "mindlm_tokenizer"
+DEFAULT_TOKENIZER_PATH = REPOSITORY_ROOT / "tokenizers" / "qwen3_tokenizer"
 
 
 def sha256_file(path):
@@ -57,7 +57,7 @@ def parse_args(argv=None):
     parser.add_argument("--heldout_ppm", type=int, default=5000)
     parser.add_argument("--prefix_chars", type=int, default=30)
     parser.add_argument("--shuffle_window", type=int, default=1024)
-    parser.add_argument("--boundary_token", default=None, help="Defaults to the tokenizer EOS token")
+    parser.add_argument("--boundary_token", default=None, help="Defaults to Qwen <|endoftext|> when declared special, otherwise tokenizer EOS")
     args = parser.parse_args(argv)
     if min(args.max_seq_len, args.prefix_chars, args.shuffle_window) < 1:
         parser.error("sequence length, prefix length and shuffle window must be positive")

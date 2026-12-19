@@ -116,7 +116,7 @@ def parse_args(argv=None):
         "--boundary_token",
         default=None,
         help=(
-            "Document boundary token, defaulting to the tokenizer EOS (</s> for mindlm)."
+            "Document boundary: Qwen <|endoftext|> when declared special, otherwise tokenizer EOS."
         ),
     )
     parser.add_argument(
@@ -145,6 +145,8 @@ def parse_args(argv=None):
         type=int,
         default=8,
     )
+    parser.add_argument("--zero_stage", type=int, choices=(0, 1), default=0,
+                        help="Shard AdamW state across distributed ranks (stage 1)")
     parser.add_argument("--grad_clip", type=float, default=1.0)
     parser.add_argument("--log_interval", type=int, default=100)
     parser.add_argument("--save_interval", type=int, default=1000)
@@ -211,7 +213,7 @@ def parse_args(argv=None):
     if parsed.epochs is None:
         parsed.epochs = 2
     if parsed.tokenizer_path is None:
-        parsed.tokenizer_path = str(REPOSITORY_ROOT / "tokenizers" / "mindlm_tokenizer")
+        parsed.tokenizer_path = str(REPOSITORY_ROOT / "tokenizers" / "qwen3_tokenizer")
     if parsed.num_workers is None:
         parsed.num_workers = 0 if parsed.data_mode == "streaming" else 4
     return parsed
@@ -434,9 +436,13 @@ def seed_everything(seed, device):
         torch.cuda.manual_seed_all(seed)
 
 
-def build_optimizer(model, learning_rate, weight_decay, use_fused):
+def build_optimizer(model, learning_rate, weight_decay, use_fused, zero_stage=0, betas=(0.9, 0.95)):
     """Create AdamW groups with standard no-decay exceptions."""
 
+    if zero_stage not in (0, 1):
+        raise ValueError("zero_stage must be 0 or 1")
+    if zero_stage == 1 and (not dist.is_initialized() or dist.get_world_size() <= 1):
+        raise ValueError("--zero_stage 1 requires initialized distributed training with world_size > 1")
     decay, no_decay = [], []
     for name, parameter in model.named_parameters():
         if not parameter.requires_grad:
@@ -449,13 +455,22 @@ def build_optimizer(model, learning_rate, weight_decay, use_fused):
             or getattr(parameter, "_no_weight_decay", False)
         )
         (no_decay if exempt else decay).append(parameter)
-    return optim.AdamW(
+    optimizer_class = optim.AdamW
+    optimizer_kwargs = {}
+    if zero_stage == 1:
+        from torch.distributed.optim import ZeroRedundancyOptimizer
+
+        optimizer_class = ZeroRedundancyOptimizer
+        optimizer_kwargs = {"optimizer_class": optim.AdamW, "overlap_with_ddp": False}
+    return optimizer_class(
         [
             {"params": decay, "weight_decay": weight_decay},
             {"params": no_decay, "weight_decay": 0.0},
         ],
         lr=learning_rate,
+        betas=betas,
         fused=use_fused,
+        **optimizer_kwargs,
     )
 
 
@@ -609,6 +624,8 @@ def build_training_contract(
             "num_workers",
         )
     }
+    if args.zero_stage == 1:
+        contract["zero_stage"] = 1
     boundary_token, boundary_token_id = resolve_boundary_token(
         tokenizer, getattr(args, "boundary_token", None)
     )
@@ -810,6 +827,8 @@ class PackedPretrainTrainer:
         self.args = args
         self.world_size = dist.get_world_size() if dist.is_initialized() else 1
         self.rank = dist.get_rank() if dist.is_initialized() else 0
+        if args.zero_stage == 1 and self.world_size <= 1:
+            raise ValueError("--zero_stage 1 requires initialized distributed training with world_size > 1")
         self.streaming = args.data_mode == "streaming"
         if self.world_size > 1 and not self.streaming:
             raise ValueError("distributed pretraining currently requires --data_mode streaming")
@@ -958,6 +977,7 @@ class PackedPretrainTrainer:
             args.learning_rate,
             args.weight_decay,
             self.device.type == "cuda",
+            zero_stage=args.zero_stage,
         )
         self.scaler = torch.amp.GradScaler(self.device.type, enabled=False)
         self.loss_model = ModelWithLoss(self.model, args.loss_chunk_tokens)
@@ -967,10 +987,15 @@ class PackedPretrainTrainer:
                 device_ids=[self.device.index] if self.device.type == "cuda" else None,
                 broadcast_buffers=False,
                 find_unused_parameters=self.model_config.use_moe,
+                gradient_as_bucket_view=args.zero_stage == 1,
             )
             seed_everything(args.seed + self.rank, self.device)
         if checkpoint_metadata is not None:
             self.optimizer.load_state_dict(checkpoint_metadata["optimizer"])
+            if args.zero_stage == 1:
+                # ZeRO steps through optim.state; the wrapper's load creates a
+                # redundant copy of owned state that is not used for updates.
+                self.optimizer.state.clear()
             self.scaler.load_state_dict(checkpoint_metadata["scaler"])
             self.current_learning_rate = float(
                 self.resume_state["optimizer_step"]["learning_rate"]
@@ -978,6 +1003,7 @@ class PackedPretrainTrainer:
             for group in self.optimizer.param_groups:
                 group["lr"] = self.current_learning_rate
 
+        del checkpoint_metadata
         self.train_loader, self.validation_loader = _seeded_loaders(
             args,
             self.device,
@@ -1018,6 +1044,9 @@ class PackedPretrainTrainer:
             }
         rng = capture_rng_state(self.device, local_cuda_only=self.world_size > 1)
         rank_states = None
+        if self.args.zero_stage == 1:
+            # Collective on every rank; PyTorch retains the full state on CPU.
+            self.optimizer.consolidate_state_dict(to=0)
         if self.world_size > 1:
             rank_states = [None] * self.world_size if self.rank == 0 else None
             dist.gather_object({"cursor": asdict(self.cursor), "rng": rng}, rank_states, dst=0)
@@ -1040,19 +1069,25 @@ class PackedPretrainTrainer:
         }
         if self.world_size > 1:
             state["distributed"] = {"world_size": self.world_size, "rank_states": rank_states}
-        save_training_checkpoint(
-            path,
-            self.model,
-            self.optimizer,
-            self.scaler,
-            self.model_config,
-            self.cursor.epoch,
-            self.cursor.global_update,
-            self.cursor.epoch_complete,
-            training_stage="pretrain",
-            wandb_run_id=self.wandb_run_id,
-            extra_state={CHECKPOINT_STATE_KEY: state},
-        )
+        try:
+            save_training_checkpoint(
+                path,
+                self.model,
+                self.optimizer,
+                self.scaler,
+                self.model_config,
+                self.cursor.epoch,
+                self.cursor.global_update,
+                self.cursor.epoch_complete,
+                training_stage="pretrain",
+                wandb_run_id=self.wandb_run_id,
+                extra_state={CHECKPOINT_STATE_KEY: state},
+            )
+        finally:
+            if self.args.zero_stage == 1:
+                # This private cache is only used for consolidated state_dict().
+                # Release full CPU moments after serialization, not local shards.
+                self.optimizer._all_state_dicts.clear()
         print(
             f"Saved checkpoint: {path} epoch={self.cursor.epoch} "
             f"next_batch={self.cursor.next_batch} update={self.cursor.global_update}",
@@ -1066,7 +1101,7 @@ class PackedPretrainTrainer:
             f"Pretrain config={self.args.model_config} "
             f"params={sum(p.numel() for p in self.model.parameters())} "
             f"data_mode={self.args.data_mode} "
-            f"world_size={self.world_size} "
+            f"world_size={self.world_size} zero_stage={self.args.zero_stage} "
             f"train_sequences={self.train_size if self.train_size is not None else 'unknown'} "
             f"val_sequences={('at_most_' + str(self.validation_dataset.max_records * self.world_size)) if self.streaming else len(self.validation_dataset)} "
             f"batches_per_epoch={self.plan.batches_per_epoch} "

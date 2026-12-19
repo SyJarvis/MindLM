@@ -250,10 +250,12 @@ class PackedPretrainTrainingTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             inputs = self.inputs(directory)
             _, original, _, _, _ = self.run_main(Path(directory) / "first", inputs, small_config(), limit=1)
-            for key in ("config", "train", "val", "tokenizer"):
+            for key in ("config", "train", "val", "tokenizer", "zero_stage"):
                 checkpoint = copy.deepcopy(original)
                 contract = checkpoint["extra_state"]["pretrain"]["contract"]
-                if key == "config":
+                if key == "zero_stage":
+                    contract[key] = 1
+                elif key == "config":
                     contract[key]["dropout"] = 0.25
                     checkpoint["config"]["dropout"] = 0.25
                 else:
@@ -325,6 +327,15 @@ class PackedPretrainTrainingTest(unittest.TestCase):
             exempt = p.ndim < 2 or name.endswith(("bias", "A_log", "dt_bias")) or p is marked
             self.assertEqual(groups[id(p)], 0 if exempt else 0.1, name)
             self.assertEqual(p.dtype, torch.float32)
+
+    def test_zero_stage_is_opt_in_and_requires_multiple_initialized_ranks(self):
+        self.assertEqual(pretrain.parse_args([]).zero_stage, 0)
+        with self.assertRaisesRegex(ValueError, "initialized distributed"):
+            pretrain.build_optimizer(MindLM(small_config()), 0.003, 0.1, False, zero_stage=1)
+        with tempfile.TemporaryDirectory() as directory:
+            inputs = self.inputs(directory)
+            _, checkpoint, _, _, _ = self.run_main(Path(directory) / "out", inputs, small_config(), limit=1)
+            self.assertNotIn("zero_stage", checkpoint["extra_state"]["pretrain"]["contract"])
 
     def test_invalid_arguments_existing_assets_and_conflicting_cursor_are_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -448,7 +459,7 @@ class StreamingPretrainTrainingTest(unittest.TestCase):
     def test_mode_defaults_constraints_and_boundary_resolution(self):
         packed = pretrain.parse_args(["--train_data_prefix", "train", "--validation_data_prefix", "val"])
         self.assertEqual(packed.num_workers, 4)
-        self.assertTrue(packed.tokenizer_path.endswith("tokenizers/mindlm_tokenizer"))
+        self.assertTrue(packed.tokenizer_path.endswith("tokenizers/qwen3_tokenizer"))
         online = pretrain.parse_args(["--data_mode", "streaming", "--schedule_updates", "10"])
         self.assertEqual(online.num_workers, 0)
         self.assertEqual(online.data_path, "data/pretrain_t2t.jsonl")
@@ -574,7 +585,7 @@ class StreamingPretrainTrainingTest(unittest.TestCase):
                 self.run_training(corpus, Path(directory) / "source", extra=["--resume_from", str(path)])
 
 
-def _distributed_training_worker(rank, directory, use_moe=False):
+def _distributed_training_worker(rank, directory, use_moe=False, zero_stage=0):
     root = Path(directory)
     torch.set_num_threads(1)
     dist.init_process_group("gloo", init_method=(root / "rendezvous").as_uri(),
@@ -587,8 +598,10 @@ def _distributed_training_worker(rank, directory, use_moe=False):
         for stop in (1, 2):
             runs.extend([(f"stop{stop}", stop, None, 0.2, 2),
                          (f"resume{stop}", 0, f"stop{stop}", 0.2, 2)])
-        if use_moe:
+        if use_moe and zero_stage == 0:
             runs = runs[:1]
+        if zero_stage == 1:
+            runs.insert(0, ("baseline", 0, None, 0, 1))
         for label, limit, resume, dropout, epochs in runs:
             seen, updates, models = [], [], []
             cfg = small_moe_config(dropout=dropout) if use_moe else small_config(dropout)
@@ -607,9 +620,14 @@ def _distributed_training_worker(rank, directory, use_moe=False):
                 updates.append({"model": copy.deepcopy(model.state_dict()), "micro_count": len(seen),
                                 "grads": {name: p.grad.detach().clone() for name, p in model.named_parameters()
                                           if p.grad is not None}})
-                return original_step(optimizer, *args, **kwargs)
+                result = original_step(optimizer, *args, **kwargs)
+                updates[-1]["owned_state"] = [name for name, parameter in model.named_parameters()
+                                               if parameter in optimizer.state]
+                return result
 
-            extra = ["--epochs", str(epochs), "--validation_max_records", "16", "--limit_updates", str(limit)]
+            stage = 0 if label == "baseline" else zero_stage
+            extra = ["--zero_stage", str(stage)]
+            extra += ["--epochs", str(epochs), "--validation_max_records", "16", "--limit_updates", str(limit)]
             if resume:
                 extra += ["--resume_from", str(root / resume / "mindlm_pretrain_mindlm_0.2b_gdn_latest.pt")]
             with mock.patch.object(pretrain.AutoTokenizer, "from_pretrained", return_value=StreamingTokenizer()), \
@@ -617,7 +635,33 @@ def _distributed_training_worker(rank, directory, use_moe=False):
                     mock.patch.object(pretrain, "MindLM", side_effect=make_model), \
                     mock.patch.object(torch.optim.AdamW, "step", new=step), \
                     (root / f"{label}-rank{rank}.log").open("w") as log, contextlib.redirect_stdout(log):
-                pretrain.run_training(helper.args(corpus, root / label, extra))
+                args = helper.args(corpus, root / label, extra)
+                trainer = pretrain.PackedPretrainTrainer(args)
+                if stage == 1:
+                    assert trainer.loss_model.gradient_as_bucket_view
+                    assert not trainer.optimizer._overlap_with_ddp
+                trainer.train()
+                dist.barrier()
+                if stage == 1:
+                    assert not trainer.optimizer._all_state_dicts
+                    local_parameters = set(trainer.optimizer.optim.state)
+                    assert local_parameters < set(trainer.model.parameters())
+                    assert all(trainer.optimizer._param_to_rank[p] == rank for p in local_parameters)
+                    if resume:
+                        assert not trainer.optimizer.state
+                    if label == "gradient":
+                        baseline = torch.load(root / "baseline/mindlm_pretrain_mindlm_0.2b_gdn_latest.pt",
+                                              weights_only=True)
+                        actual = torch.load(root / label / "mindlm_pretrain_mindlm_0.2b_gdn_latest.pt",
+                                            weights_only=True)
+                        assert_nested_equal(helper, actual["model"], baseline["model"])
+                        assert_nested_equal(helper, actual["optimizer"], baseline["optimizer"])
+                        assert actual["extra_state"]["pretrain"]["contract"]["zero_stage"] == 1
+                        bad_args = helper.args(corpus, root / "bad_stage", [
+                            "--epochs", "1", "--validation_max_records", "16",
+                            "--resume_from", str(root / label / "mindlm_pretrain_mindlm_0.2b_gdn_latest.pt")])
+                        with helper.assertRaisesRegex(ValueError, "resume contract mismatch"):
+                            pretrain.PackedPretrainTrainer(bad_args)
             torch.save({"seen": seen, "updates": updates}, root / f"{label}-rank{rank}.pt")
             dist.barrier()
     finally:
@@ -625,6 +669,8 @@ def _distributed_training_worker(rank, directory, use_moe=False):
 
 
 class DistributedPretrainTrainingTest(unittest.TestCase):
+    zero_stage = 0
+
     def test_moe_unused_experts_empty_rank_and_token_weighted_auxiliary_gradients(self):
         with tempfile.TemporaryDirectory(prefix="mindlm-moe-ddp-") as directory:
             root = Path(directory)
@@ -636,7 +682,7 @@ class DistributedPretrainTrainingTest(unittest.TestCase):
                     break
             rows = [text for pair in zip(train[:7], heldout[:7]) for text in pair]
             (root / "pretrain_t2t.jsonl").write_text("".join(json.dumps({"text": x}) + "\n" for x in rows))
-            context = mp.spawn(_distributed_training_worker, args=(directory, True), nprocs=2, join=False)
+            context = mp.spawn(_distributed_training_worker, args=(directory, True, self.zero_stage), nprocs=2, join=False)
             deadline = time.monotonic() + 90
             try:
                 while not context.join(timeout=1):
@@ -648,6 +694,9 @@ class DistributedPretrainTrainingTest(unittest.TestCase):
                         process.terminate()
                     process.join(timeout=5)
             results = [torch.load(root / f"gradient-rank{rank}.pt", weights_only=True) for rank in range(2)]
+            if self.zero_stage == 1:
+                self.assertTrue(all(set(a["owned_state"]).isdisjoint(b["owned_state"])
+                                    for a, b in zip(results[0]["updates"], results[1]["updates"])))
             self.assertTrue(all(not batch.any() for batch in results[1]["seen"]))
             self.assertEqual([len(result["updates"]) for result in results], [2, 2])
             first = 0
@@ -670,6 +719,15 @@ class DistributedPretrainTrainingTest(unittest.TestCase):
                         torch.testing.assert_close(actual.get(name, torch.zeros_like(parameter)), gradient,
                                                    atol=3e-6, rtol=5e-5, msg=f"rank {rank}: {name}")
 
+            if self.zero_stage == 1:
+                complete = torch.load(root / "full/mindlm_pretrain_mindlm_0.2b_gdn_latest.pt", weights_only=True)
+                for stop in (1, 2):
+                    partial = torch.load(root / f"stop{stop}/mindlm_pretrain_mindlm_0.2b_gdn_latest.pt", weights_only=True)
+                    self.assertEqual(partial["epoch_complete"], stop == 2)
+                    resumed = torch.load(root / f"resume{stop}/mindlm_pretrain_mindlm_0.2b_gdn_latest.pt", weights_only=True)
+                    for key in ("model", "optimizer", "scaler", "epoch", "step", "epoch_complete", "extra_state"):
+                        assert_nested_equal(self, resumed[key], complete[key])
+
     def test_sharded_uneven_training_global_gradients_and_exact_resume(self):
         with tempfile.TemporaryDirectory(prefix="mindlm-ddp-test-") as directory:
             root = Path(directory)
@@ -685,7 +743,7 @@ class DistributedPretrainTrainingTest(unittest.TestCase):
             for index in range(7):
                 rows.extend([train[index], train[7 + index] if index < 2 else heldout[index - 2]])
             (root / "pretrain_t2t.jsonl").write_text("".join(json.dumps({"text": x}) + "\n" for x in rows))
-            context = mp.spawn(_distributed_training_worker, args=(directory,), nprocs=2, join=False)
+            context = mp.spawn(_distributed_training_worker, args=(directory, False, self.zero_stage), nprocs=2, join=False)
             deadline = time.monotonic() + 90
             try:
                 while not context.join(timeout=1):
@@ -698,6 +756,9 @@ class DistributedPretrainTrainingTest(unittest.TestCase):
                     process.join(timeout=5)
 
             results = [torch.load(root / f"gradient-rank{rank}.pt", weights_only=True) for rank in range(2)]
+            if self.zero_stage == 1:
+                self.assertTrue(all(set(a["owned_state"]).isdisjoint(b["owned_state"])
+                                    for a, b in zip(results[0]["updates"], results[1]["updates"])))
             real_rows = [tuple(row.tolist()) for result in results for batch in result["seen"] for row in batch
                          if bool(row.any())]
             expected_rows = [tuple(int(ch) + 1 for ch in text) for text in train[:9]]
@@ -728,6 +789,12 @@ class DistributedPretrainTrainingTest(unittest.TestCase):
                 resumed = torch.load(root / f"resume{stop}/mindlm_pretrain_mindlm_0.2b_gdn_latest.pt", weights_only=True)
                 for key in ("model", "optimizer", "scaler", "epoch", "step", "epoch_complete", "extra_state"):
                     assert_nested_equal(self, resumed[key], complete[key])
+
+
+class ZeroOnePretrainTrainingTest(DistributedPretrainTrainingTest):
+    """Repeat real two-rank AdamW/empty-rank/resume coverage with sharded state."""
+
+    zero_stage = 1
 
 
 if __name__ == "__main__":
