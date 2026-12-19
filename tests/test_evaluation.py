@@ -91,7 +91,9 @@ class EvaluationTest(unittest.TestCase):
         self.assertEqual(metadata["step"], 17)
         self.assertFalse(model.training)
         self.assertIs(model.output.weight, model.tok_embeddings.weight)
+        self.assertFalse(any(buffer.is_complex() for buffer in model.buffers()))
         self.assertTrue(model.pos_cis.is_complex())
+        self.assertEqual(set(model.state_dict()), set(self.model.state_dict()))
         for name, expected in self.model.state_dict().items():
             torch.testing.assert_close(model.state_dict()[name], expected, rtol=0, atol=0)
         with torch.inference_mode():

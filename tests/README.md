@@ -5,6 +5,7 @@
 | 文件 | 覆盖范围 |
 |---|---|
 | [test_model.py](test_model.py) | 模型配置与初始化、前向与生成、注意力数值和后端选择 |
+| [test_export_model.py](test_export_model.py) | HF 导出流程、checkpoint/contract 配置解析、tied 权重与重载一致性 |
 | [test_pretrain_data.py](test_pretrain_data.py) | JSONL 打包、bin 数据校验、离线与在线数据一致性 |
 | [test_pretrain_training.py](test_pretrain_training.py) | 离线与在线预训练、梯度累积、学习率计划、DDP 不均衡分片与精确恢复 |
 | [test_sft_data.py](test_sft_data.py) | 工具模板、助手监督区间、在线/离线一致性、过滤与分片 |

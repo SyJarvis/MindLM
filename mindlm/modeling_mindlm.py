@@ -76,9 +76,9 @@ class RMSNorm(nn.Module):
         output = self._norm(x.float()).type_as(x)
         return output * self.weight
 
-def precompute_pos_cis(dim: int, end: int, theta: float = 10000.0):
+def precompute_pos_cis(dim: int, end: int, theta: float = 10000.0, device=None):
     """预计算旋转位置编码"""
-    freqs = 1.0 / (theta ** (torch.arange(0, dim, 2)[: (dim // 2)].float() / dim))
+    freqs = 1.0 / (theta ** (torch.arange(0, dim, 2, device=device)[: (dim // 2)].float() / dim))
     t = torch.arange(end, device=freqs.device)
     freqs = torch.outer(t, freqs).float()
     pos_cis = torch.polar(torch.ones_like(freqs), freqs)
@@ -136,10 +136,27 @@ class Attention(nn.Module):
         self.dropout = args.dropout
         self.attention_backend = args.attention_backend
         self.flash = hasattr(torch.nn.functional, 'scaled_dot_product_attention')
+        self.max_seq_len = args.max_seq_len
+        # Built lazily per device instead of a non-persistent buffer:
+        # transformers' save_pretrained drops persistent=False buffers, and
+        # reloading would otherwise leave a randomly initialized mask.
+        self._mask_cache = {}
 
-        mask = torch.ones((1, 1, args.max_seq_len, args.max_seq_len), dtype=torch.bool)
-        mask = torch.triu(mask, diagonal=1)
-        self.register_buffer("mask", mask, persistent=False)
+    def _mask(self, device=None):
+        target = self.wq.weight.device if device is None else torch.device(device)
+        cached = self._mask_cache.get(target)
+        if cached is None:
+            mask = torch.ones((1, 1, self.max_seq_len, self.max_seq_len),
+                              dtype=torch.bool, device=target)
+            mask = torch.triu(mask, diagonal=1)
+            self._mask_cache = {target: mask}
+            cached = mask
+        return cached
+
+    @property
+    def mask(self):
+        """Causal mask compatible with callers of the former buffer."""
+        return self._mask()
 
     def _flash_attention(self, query, key, value):
         if _flash_attn_4 is None:
@@ -183,7 +200,7 @@ class Attention(nn.Module):
         xv = repeat_kv(xv, self.n_rep).transpose(1, 2)
         xq = xq.transpose(1, 2)
         total_length = past_length + seqlen
-        blocked = self.mask[:, :, past_length:total_length, :total_length]
+        blocked = self._mask(x.device)[:, :, past_length:total_length, :total_length]
         if self.flash:
             output = F.scaled_dot_product_attention(
                 xq, xk, xv,
@@ -780,14 +797,10 @@ class MindLM(PreTrainedModel, GenerationMixin):
         self.output = nn.Linear(config.dim, config.vocab_size, bias=False)
         self.tok_embeddings.weight = self.output.weight
 
-        if has_normal:
-            pos_cis = precompute_pos_cis(
-                config.dim // config.n_heads,
-                config.max_seq_len
-            )
-            self.register_buffer("pos_cis", pos_cis, persistent=False)
-        else:
-            self.pos_cis = None
+        self._has_normal_attention = has_normal
+        # Lazy complex RoPE table (cannot be stored in safetensors or preserved
+        # by Tensor.to(dtype)); rebuilt on demand from the config.
+        self._pos_cis_cache = None
 
         for layer in self.layers:
             projection = layer.attention.out_proj if layer.layer_type == 'linear_attention' else layer.attention.wo
@@ -800,6 +813,33 @@ class MindLM(PreTrainedModel, GenerationMixin):
         self.apply(self._init_weights)
 
         self.post_init()
+
+    def _pos_cis(self, device=None):
+        if not self._has_normal_attention:
+            return None
+        target = None
+        if device is not None:
+            target = torch.device(device)
+        elif len(self.layers):
+            for parameter in self.parameters():
+                target = parameter.device
+                break
+        if target is None:
+            target = torch.device("cpu")
+        cached = self._pos_cis_cache
+        if cached is None or cached.device != target:
+            cached = precompute_pos_cis(
+                self.config.dim // self.config.n_heads,
+                self.config.max_seq_len,
+                device=target,
+            )
+            self._pos_cis_cache = cached
+        return cached
+
+    @property
+    def pos_cis(self):
+        """Complex RoPE table rebuilt lazily; None without attention layers."""
+        return self._pos_cis()
 
     def _init_weights(self, module):
         if isinstance(module, (nn.Linear, nn.Embedding)):
@@ -826,6 +866,18 @@ class MindLM(PreTrainedModel, GenerationMixin):
                 module.dt_bias.copy_(dt + torch.log(-torch.expm1(-dt)))
             module._mindlm_v3_initialized = True
             return
+
+    def get_input_embeddings(self):
+        return self.tok_embeddings
+
+    def get_output_embeddings(self):
+        return self.output
+
+    def _tie_weights(self):
+        """Keep the output head tied to the input embedding across loads."""
+        if getattr(self.config, "tie_word_embeddings", True):
+            if self.output.weight is not self.tok_embeddings.weight:
+                self.output.weight = self.tok_embeddings.weight
 
     def mark_tied_weights_as_initialized(self, loading_info):
         """覆写父类方法：只标记已初始化，不从 missing_keys 中移除绑定权重。
@@ -885,8 +937,9 @@ class MindLM(PreTrainedModel, GenerationMixin):
         h = self.dropout(h)
 
         pos_cis = None
-        if self.pos_cis is not None:
-            pos_cis = self.pos_cis[past_length:total_length]
+        pos_cis_table = self._pos_cis(input_ids.device)
+        if pos_cis_table is not None:
+            pos_cis = pos_cis_table[past_length:total_length]
 
         presents = []
         auxiliary_losses = []
