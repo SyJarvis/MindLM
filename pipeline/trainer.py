@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import Counter, deque
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field
+import hashlib
 import json
 import math
 import os
@@ -94,6 +95,7 @@ class TrainerConfig:
     boundary_token: Optional[str] = None
     aux_loss_mode: str = "token_weighted"  # "token_weighted" or "none"
     device: str = "cpu"
+    torch_compile: bool = False
     log_interval: int = 1
     use_wandb_offline: bool = False
     wandb_project: str = "MindLM-Pipeline"
@@ -232,6 +234,7 @@ def compute_summed_loss(
     loss_mask: torch.Tensor,
     chunk_tokens: int,
     aux_loss_mode: str = "token_weighted",
+    all_supervised: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Return ``(total_loss_sum, ce_sum_detached, supervised_tokens_detached)``.
 
@@ -247,8 +250,12 @@ def compute_summed_loss(
         loss_mask,
         chunk_tokens=chunk_tokens,
         reduction="sum",
+        all_supervised=all_supervised,
     )
-    sup_tokens = loss_mask.to(dtype=torch.float32).sum()
+    if all_supervised:
+        sup_tokens = torch.tensor(float(input_ids.numel()), dtype=torch.float32, device=input_ids.device)
+    else:
+        sup_tokens = loss_mask.to(dtype=torch.float32).sum()
     total_loss = ce_sum
     if aux_loss_mode == "token_weighted" and output.aux_loss is not None:
         total_loss = total_loss + sup_tokens * output.aux_loss
@@ -258,25 +265,45 @@ def compute_summed_loss(
 class PipelineLossModule(nn.Module):
     """DDP-wrappable forward loss module returning summed CE + MoE aux loss."""
 
-    def __init__(self, model: MindLM, chunk_tokens: int, aux_loss_mode: str = "token_weighted"):
+    def __init__(
+        self,
+        model: MindLM,
+        chunk_tokens: int,
+        aux_loss_mode: str = "token_weighted",
+        compiled_model: Optional[Any] = None,
+        compiled_shape: Optional[tuple[int, int]] = None,
+    ):
         super().__init__()
         self.model = model
         self.chunk_tokens = chunk_tokens
         self.aux_loss_mode = aux_loss_mode
+        # Store optional compiled wrapper outside nn.Module._modules so DDP/parameters()
+        # never see duplicate parameter registrations.
+        object.__setattr__(self, "_compiled_model", compiled_model)
+        self._compiled_shape = compiled_shape
 
     def forward(
         self,
         input_ids: torch.Tensor,
         targets: torch.Tensor,
         loss_mask: torch.Tensor,
+        all_supervised: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        active_model = self.model
+        if (
+            self._compiled_model is not None
+            and self.training
+            and (self._compiled_shape is None or tuple(input_ids.shape) == self._compiled_shape)
+        ):
+            active_model = self._compiled_model
         return compute_summed_loss(
-            self.model,
+            active_model,
             input_ids,
             targets,
             loss_mask,
             chunk_tokens=self.chunk_tokens,
             aux_loss_mode=self.aux_loss_mode,
+            all_supervised=all_supervised,
         )
 
 
@@ -712,6 +739,20 @@ def commit_distributed_checkpoint(
     return commit_dir
 
 
+def _hash_batch_tensors(
+    input_ids: torch.Tensor,
+    targets: torch.Tensor,
+    loss_mask: torch.Tensor,
+) -> str:
+    """Fast deterministic SHA-256 digest over batch tensor shapes, dtypes, and raw bytes."""
+    digest = hashlib.sha256()
+    for tensor in (input_ids, targets, loss_mask):
+        arr = tensor.detach().cpu().contiguous().numpy()
+        digest.update(f"{arr.shape}:{arr.dtype.str}:".encode("ascii"))
+        digest.update(arr.tobytes())
+    return digest.hexdigest()
+
+
 def _all_reduce_scalar(value: float, device: torch.device, op: Any = dist.ReduceOp.SUM) -> float:
     if not dist.is_initialized() or dist.get_world_size() <= 1:
         return float(value)
@@ -871,6 +912,9 @@ class IndexedPipelineTrainer:
                 )
 
         self.model.to(self.device)
+        # Pre-build RoPE cos/sin table on target device before torch.compile so step 1 has 0 graph breaks.
+        if hasattr(self.model, "_rope_cos_sin"):
+            self.model._rope_cos_sin(self.device)
         self.optimizer = build_pipeline_optimizer(
             self.model,
             learning_rate=self.cfg.learning_rate,
@@ -883,19 +927,41 @@ class IndexedPipelineTrainer:
             self.device.type,
             enabled=self.device.type == "cuda" and self.cfg.dtype == "float16",
         )
+        expected_train_shape = (self.cfg.batch_size, self.cfg.max_seq_len)
+        compiled_model: Optional[Any] = None
+        if self.cfg.torch_compile:
+            if self.model_config.use_moe:
+                # Compile per TransformerBlock so 24-layer MoE models avoid tracing 9,000+
+                # expert weights in one monolithic graph while keeping state_dict keys clean.
+                for layer in self.model.layers:
+                    layer._compiled_block_forward = torch.compile(layer._block_forward)
+                    layer._compiled_input_shape = expected_train_shape
+            else:
+                compiled_model = torch.compile(self.model)
+
         self.loss_module: nn.Module = PipelineLossModule(
             self.model,
             chunk_tokens=self.cfg.loss_chunk_tokens,
             aux_loss_mode=self.cfg.aux_loss_mode,
+            compiled_model=compiled_model,
+            compiled_shape=expected_train_shape,
         )
+        self._manual_grad_sync = self.world_size > 1 and self.cfg.zero_stage == 1
         if self.world_size > 1:
-            self.loss_module = DistributedDataParallel(
-                self.loss_module,
-                device_ids=[self.device.index] if self.device.type == "cuda" else None,
-                broadcast_buffers=False,
-                find_unused_parameters=self.model_config.use_moe,
-                gradient_as_bucket_view=self.cfg.zero_stage == 1,
-            )
+            if self._manual_grad_sync:
+                # Under ZeRO-1, bypass DDP wrapper so gradient accumulation does 0 redundant
+                # per-microbatch all-reduces and avoids allocating a 2nd 26 GiB DDP bucket buffer.
+                with torch.no_grad():
+                    for param in self.model.parameters():
+                        dist.broadcast(param.data, src=0)
+            else:
+                self.loss_module = DistributedDataParallel(
+                    self.loss_module,
+                    device_ids=[self.device.index] if self.device.type == "cuda" else None,
+                    broadcast_buffers=False,
+                    find_unused_parameters=self.model_config.use_moe,
+                    gradient_as_bucket_view=False,
+                )
             seed_everything(self.cfg.seed + self.rank, self.device)
 
         self.epoch = 0
@@ -979,6 +1045,52 @@ class IndexedPipelineTrainer:
                 self.wandb_run_id = getattr(run, "id", self.wandb_run_id)
 
     def _build_epoch_stream(self, epoch: int) -> tuple[EpochPlan, RankShard, Any]:
+        from pipeline.parquet_stream import ParquetPretrainRankStream, ParquetStreamBackend
+
+        if isinstance(self.backend, ParquetStreamBackend):
+            if self.cfg.task != "pretrain":
+                raise ValueError("parquet_stream backend only supports task='pretrain'")
+            if self.cfg.max_updates is None:
+                raise ValueError("parquet_stream backend requires an explicit --max_updates token budget")
+            empty_arr = np.zeros(0, dtype=np.uint64)
+            plan = EpochPlan(
+                epoch=epoch,
+                mode="parquet_stream",
+                algorithm="pcg64_parquet_rg_v1",
+                seed=self.cfg.seed,
+                derived_seed=0,
+                sequence=empty_arr,
+                memmap_path=None,
+                sequence_sha256="",
+                source_stats={},
+                next_source_cursors={},
+            )
+            shard = RankShard(
+                rank=self.rank,
+                world_size=self.world_size,
+                tail_policy=self.cfg.tail_policy,
+                rank_ids=empty_arr,
+                global_usable_length=0,
+                dropped_ids=empty_arr,
+                padded_ids=empty_arr,
+            )
+            prefetch = max(0, int(self.cfg.max_inflight)) if self.cfg.num_workers > 0 else 0
+            stream = ParquetPretrainRankStream(
+                backend=self.backend,
+                tokenizer=self.tokenizer,
+                seq_len=self.cfg.max_seq_len,
+                batch_size=self.cfg.batch_size,
+                boundary_token_id=self.boundary_token_id,
+                pad_token_id=self.pad_token_id,
+                seed=self.cfg.seed,
+                epoch=epoch,
+                rank=self.rank,
+                world_size=self.world_size,
+                source_weights=self.cfg.source_weights,
+                prefetch_batches=prefetch,
+            )
+            return plan, shard, stream
+
         train_ids = self.backend.get_split_ids("train")
         cache_dir = self.perm_cache_dir if self.rank == 0 else None
         plan = build_epoch_source_schedule(
@@ -1037,30 +1149,109 @@ class IndexedPipelineTrainer:
             group["lr"] = lr
         return float(lr)
 
+    def _sync_manual_gradients(self) -> None:
+        """Bucketed single-pass SUM all-reduce once per update window under ZeRO-1.
+
+        Preserves exact ``grad=None`` semantics for globally unused MoE experts while
+        bounding temporary communication memory to one reusable 128 MiB buffer.
+        """
+        if not self._manual_grad_sync:
+            return
+        params = [p for p in self.model.parameters() if p.requires_grad]
+        if not params:
+            return
+
+        has_grad = torch.tensor(
+            [1 if p.grad is not None else 0 for p in params],
+            dtype=torch.int8,
+            device=self.device,
+        )
+        dist.all_reduce(has_grad, op=dist.ReduceOp.MAX)
+        active_flags = has_grad.cpu().tolist()
+        active_params = [p for p, flag in zip(params, active_flags) if flag]
+        if not active_params:
+            return
+
+        bucket_elems = 32 * 1024 * 1024  # 128 MiB FP32 reusable communication buffer
+        max_param_elems = max(p.numel() for p in active_params)
+        buf_elems = max(bucket_elems, max_param_elems)
+        bucket = torch.empty(buf_elems, dtype=torch.float32, device=self.device)
+
+        idx = 0
+        n_active = len(active_params)
+        while idx < n_active:
+            chunk: list[tuple[nn.Parameter, int, int]] = []
+            offset = 0
+            while idx < n_active:
+                p = active_params[idx]
+                numel = p.numel()
+                if chunk and offset + numel > buf_elems:
+                    break
+                chunk.append((p, offset, offset + numel))
+                offset += numel
+                idx += 1
+
+            for p, start, end in chunk:
+                if p.grad is None:
+                    bucket[start:end].zero_()
+                elif p.grad.dtype == torch.float32:
+                    bucket[start:end].copy_(p.grad.detach().reshape(-1))
+                else:
+                    bucket[start:end].copy_(p.grad.detach().reshape(-1).float())
+
+            dist.all_reduce(bucket[:offset], op=dist.ReduceOp.SUM)
+
+            for p, start, end in chunk:
+                if p.grad is None:
+                    p.grad = bucket[start:end].view_as(p).to(dtype=p.dtype).clone()
+                elif p.grad.dtype == torch.float32:
+                    p.grad.detach().reshape(-1).copy_(bucket[start:end])
+                else:
+                    p.grad.detach().reshape(-1).copy_(bucket[start:end].to(dtype=p.dtype))
+
+    def _zero_grad(self) -> None:
+        """Clear optimizer and all model parameter gradients (including non-local ZeRO-1 shards)."""
+        self.optimizer.zero_grad(set_to_none=True)
+        self.model.zero_grad(set_to_none=True)
+
     def _dummy_batch(self) -> dict[str, Any]:
         dummy_len = min(self.cfg.max_seq_len, 4) if self.cfg.task == "sft" else self.cfg.max_seq_len
         return make_zero_supervision_dummy_batch(1, dummy_len, self.pad_token_id)
 
-    def _forward_backward_microbatch(self, batch: Mapping[str, Any], sync_grads: bool) -> tuple[float, int]:
-        input_ids = batch["input_ids"].to(self.device, non_blocking=True)
-        targets = batch["targets"].to(self.device, non_blocking=True)
-        loss_mask = batch["loss_mask"].to(self.device, non_blocking=True)
-        # Under ZeRO-1 with gradient_as_bucket_view=True, no_sync() allocates a second full grad buffer.
-        use_no_sync = self.world_size > 1 and not sync_grads and self.cfg.zero_stage != 1
+    def _forward_backward_microbatch(
+        self, batch: Mapping[str, Any], sync_grads: bool
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.device.type == "cuda":
+            input_ids = batch["input_ids"].pin_memory().to(self.device, non_blocking=True)
+            targets = batch["targets"].pin_memory().to(self.device, non_blocking=True)
+            loss_mask = batch["loss_mask"].pin_memory().to(self.device, non_blocking=True)
+        else:
+            input_ids = batch["input_ids"].to(self.device, non_blocking=True)
+            targets = batch["targets"].to(self.device, non_blocking=True)
+            loss_mask = batch["loss_mask"].to(self.device, non_blocking=True)
+        use_no_sync = self.world_size > 1 and not sync_grads and not self._manual_grad_sync
         sync_ctx = self.loss_module.no_sync() if use_no_sync else nullcontext()
         amp_ctx = (
             torch.amp.autocast(device_type=self.device.type, dtype=self.amp_dtype)
             if self.use_autocast
             else nullcontext()
         )
+        all_supervised = (
+            self.cfg.task == "pretrain"
+            and not batch.get("is_dummy", False)
+            and batch.get("tail_padded_records", 1) == 0
+            and int(batch.get("supervised_tokens", -1)) == int(batch["input_ids"].numel())
+        )
         with sync_ctx:
             with amp_ctx:
-                total_loss, ce_sum, sup_tokens = self.loss_module(input_ids, targets, loss_mask)
+                total_loss, ce_sum, sup_tokens = self.loss_module(
+                    input_ids, targets, loss_mask, all_supervised=all_supervised
+                )
             if self.scaler.is_enabled():
                 self.scaler.scale(total_loss).backward()
             else:
                 total_loss.backward()
-        return float(ce_sum.item()), int(round(float(sup_tokens.item())))
+        return ce_sum.to(dtype=torch.float64), sup_tokens.to(dtype=torch.float64)
 
     def evaluate(self) -> dict[str, Any]:
         """Run fixed-ID distributed validation without disturbing training state or RNG."""
@@ -1327,18 +1518,15 @@ class IndexedPipelineTrainer:
                             break
 
                         t0 = time.monotonic()
-                        self.optimizer.zero_grad(set_to_none=True)
-                        window_ce_local = 0.0
-                        window_tok_local = 0
+                        self._zero_grad()
+                        window_ce_local = torch.zeros((), dtype=torch.float64, device=self.device)
+                        window_tok_local = torch.zeros((), dtype=torch.float64, device=self.device)
                         window_dummy_local = 0
                         window_domain_tok: Counter[int] = Counter()
                         window_batch_hashes: list[str] = []
 
+                        cur_has = local_has
                         for micro in range(self.cfg.accumulation_steps):
-                            cur_has = 1 if stream.has_next() else 0
-                            cur_global_has = _all_reduce_int(cur_has, self.device, op=dist.ReduceOp.MAX)
-                            if cur_global_has == 0:
-                                break
                             batch = stream.next_microbatch() if cur_has else self._dummy_batch()
                             if batch is None:
                                 batch = self._dummy_batch()
@@ -1348,11 +1536,11 @@ class IndexedPipelineTrainer:
                                 for d_id, cnt in batch["domain_token_counts"].items():
                                     window_domain_tok[int(d_id)] += int(cnt)
                                 window_batch_hashes.append(
-                                    sha256_json([
-                                        batch["input_ids"].tolist(),
-                                        batch["targets"].tolist(),
-                                        batch["loss_mask"].tolist(),
-                                    ])
+                                    _hash_batch_tensors(
+                                        batch["input_ids"],
+                                        batch["targets"],
+                                        batch["loss_mask"],
+                                    )
                                 )
 
                             # Determine whether this microbatch is the final step of the window
@@ -1362,38 +1550,55 @@ class IndexedPipelineTrainer:
                                 nxt_local = 1 if stream.has_next() else 0
                                 nxt_global = _all_reduce_int(nxt_local, self.device, op=dist.ReduceOp.MAX)
                                 is_last_micro = nxt_global == 0
+                                cur_has = nxt_local
 
                             ce_val, sup_val = self._forward_backward_microbatch(batch, sync_grads=is_last_micro)
-                            window_ce_local += ce_val
-                            window_tok_local += sup_val
+                            window_ce_local.add_(ce_val)
+                            window_tok_local.add_(sup_val)
                             if is_last_micro:
                                 break
 
-                        # Global supervised-token aggregation & exact gradient normalization.
-                        global_ce = _all_reduce_scalar(window_ce_local, self.device, op=dist.ReduceOp.SUM)
-                        global_tok = _all_reduce_int(window_tok_local, self.device, op=dist.ReduceOp.SUM)
-                        global_dummy = _all_reduce_int(window_dummy_local, self.device, op=dist.ReduceOp.SUM)
+                        # Global supervised-token aggregation & exact gradient normalization (single sync).
+                        window_stats = torch.stack(
+                            [
+                                window_ce_local,
+                                window_tok_local,
+                                torch.tensor(float(window_dummy_local), dtype=torch.float64, device=self.device),
+                            ]
+                        )
+                        if dist.is_initialized() and self.world_size > 1:
+                            dist.all_reduce(window_stats, op=dist.ReduceOp.SUM)
+                        stats_cpu = window_stats.cpu().tolist()
+                        global_ce = float(stats_cpu[0])
+                        global_tok = int(round(stats_cpu[1]))
+                        global_dummy = int(round(stats_cpu[2]))
 
                         if global_tok == 0:
-                            self.optimizer.zero_grad(set_to_none=True)
+                            self._zero_grad()
                             continue
+
+                        if self._manual_grad_sync:
+                            self._sync_manual_gradients()
 
                         if self.scaler.is_enabled():
                             self.scaler.unscale_(self.optimizer)
 
-                        # DDP averaged gradients by 1/world_size; multiply by world_size / T_global
-                        # to obtain exact d(sum_r S_r / sum_r T_r) / dtheta.
-                        grad_scale = float(self.world_size) / float(global_tok)
+                        # DDP averaged gradients by 1/world_size (need * world_size / T_global);
+                        # manual ZeRO-1 sync already summed gradients across ranks (need * 1 / T_global).
+                        grad_scale = (1.0 if self._manual_grad_sync else float(self.world_size)) / float(global_tok)
+                        grads = [param.grad for param in self.model.parameters() if param.grad is not None]
                         local_nonfinite = 0
-                        for param in self.model.parameters():
-                            if param.grad is not None:
-                                param.grad.mul_(grad_scale)
-                                if not torch.isfinite(param.grad).all():
-                                    local_nonfinite = 1
+                        if grads:
+                            torch._foreach_mul_(grads, grad_scale)
+                            grad_inf_norms = torch._foreach_norm(grads, ord=float("inf"))
+                            if not bool(torch.isfinite(torch.stack(grad_inf_norms)).all().item()):
+                                local_nonfinite = 1
+                            del grad_inf_norms
+                        del grads
 
                         global_nonfinite = _all_reduce_int(local_nonfinite, self.device, op=dist.ReduceOp.MAX)
                         if global_nonfinite > 0:
-                            self.optimizer.zero_grad(set_to_none=True)
+                            self._zero_grad()
                             if self.scaler.is_enabled():
                                 self.scaler.update()
                             if self.cfg.nonfinite_policy == "raise":
@@ -1429,7 +1634,7 @@ class IndexedPipelineTrainer:
                             self.scaler.update()
                         else:
                             self.optimizer.step()
-                        self.optimizer.zero_grad(set_to_none=True)
+                        self._zero_grad()
 
                         self.global_update += 1
                         dt = max(time.monotonic() - t0, 1e-9)

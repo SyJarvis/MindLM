@@ -1305,8 +1305,9 @@ def open_indexed_backend(
     tokenizer: Any = None,
     tokenizer_path: Optional[os.PathLike[str] | str] = None,
 ) -> DocumentBackend:
-    """Auto-detect and open ``jsonl_indexed``, ``token_indexed``, or ``mindlm_indexed_pretrain_v1``."""
+    """Auto-detect and open ``jsonl_indexed``, ``token_indexed``, ``parquet_stream``, or ``mindlm_indexed_pretrain_v1``."""
     from pipeline.backends import JsonlIndexedBackend
+    from pipeline.parquet_stream import ParquetStreamBackend
 
     manifest_path = Path(index_dir) / "manifest.json"
     if manifest_path.is_file():
@@ -1316,6 +1317,8 @@ def open_indexed_backend(
             return TokenIndexedBackend(index_dir, tokenizer=tokenizer, tokenizer_path=tokenizer_path)
         if btype == "jsonl_indexed":
             return JsonlIndexedBackend(index_dir, eligibility_dir=eligibility_dir)
+        if btype == "parquet_stream":
+            return ParquetStreamBackend(index_dir)
         raise ValueError(f"unsupported backend_type in {manifest_path}: {btype!r}")
 
     megatron_meta = _resolve_megatron_meta_path(index_dir)

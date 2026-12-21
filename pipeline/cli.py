@@ -10,6 +10,12 @@ import time
 from typing import Optional, Sequence
 
 from pipeline.backends import OrderedPrefetchIterator
+from pipeline.parquet_stream import (
+    ParquetPretrainRankStream,
+    ParquetSourceSpec,
+    ParquetStreamBackend,
+    prepare_parquet_stream_manifest,
+)
 from pipeline.prep import PrepConfig, SourceSpec, build_eligibility_table, prepare_jsonl_index
 from pipeline.sampling import generate_epoch_permutation
 from pipeline.token_store import (
@@ -89,6 +95,58 @@ def _cmd_prep_tokens(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_prep_parquet_stream(args: argparse.Namespace) -> int:
+    sources = []
+    for item in args.input:
+        parts = item.split("::")
+        path = parts[0]
+        source_name = parts[1] if len(parts) > 1 and parts[1] else Path(path).stem
+        domain = parts[2] if len(parts) > 2 and parts[2] else source_name
+        sources.append(
+            ParquetSourceSpec(
+                path=path,
+                source_name=source_name,
+                domain=domain,
+                text_column=args.text_column,
+                val_holdout_files=args.val_holdout_files,
+            )
+        )
+    manifest = prepare_parquet_stream_manifest(
+        sources=sources,
+        out_dir=args.out_dir,
+        val_docs_per_source=args.val_docs_per_source,
+        split_seed=args.split_seed,
+    )
+    print(json.dumps(manifest["counts"], indent=2, sort_keys=True))
+    return 0
+
+
+def _parse_source_weights(raw: Optional[str], source_names: Sequence[str]) -> Optional[dict[int, float]]:
+    if not raw:
+        return None
+    name_to_id = {name: idx for idx, name in enumerate(source_names)}
+    weights: dict[int, float] = {}
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "=" not in part:
+            raise ValueError(f"invalid --source_weights entry {part!r}; expected name=weight or id=weight")
+        key, val_str = part.split("=", 1)
+        key = key.strip()
+        val = float(val_str.strip())
+        if val <= 0:
+            raise ValueError(f"source weight for {key!r} must be positive")
+        if key in name_to_id:
+            sid = name_to_id[key]
+        elif key.isdigit():
+            sid = int(key)
+        else:
+            raise ValueError(f"unknown source {key!r}; available sources: {list(source_names)}")
+        weights[sid] = val
+    return weights or None
+
+
 def _cmd_eligibility(args: argparse.Namespace) -> int:
     from transformers import AutoTokenizer
 
@@ -114,6 +172,65 @@ def _cmd_bench_io(args: argparse.Namespace) -> int:
         else None
     )
     with open_indexed_backend(args.index_dir, tokenizer=tokenizer, tokenizer_path=args.tokenizer_path) as backend:
+        if isinstance(backend, ParquetStreamBackend):
+            if tokenizer is None:
+                raise ValueError("--tokenizer_path is required for bench-io on parquet_stream")
+            from data_process.pretrain_stream import resolve_boundary_token
+
+            boundary_id = resolve_boundary_token(tokenizer)[1]
+            pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else boundary_id
+            sw = _parse_source_weights(getattr(args, "source_weights", None), backend.source_names)
+            stream = ParquetPretrainRankStream(
+                backend=backend,
+                tokenizer=tokenizer,
+                seq_len=args.seq_len,
+                batch_size=args.batch_size,
+                boundary_token_id=boundary_id,
+                pad_token_id=pad_id,
+                seed=args.seed,
+                epoch=0,
+                rank=0,
+                world_size=1,
+                source_weights=sw,
+                prefetch_batches=args.max_inflight if args.num_workers > 0 else 0,
+            )
+            t0 = time.monotonic()
+            total_tok = 0
+            batches = 0
+            dom_tok: dict[str, int] = {d: 0 for d in backend.domain_names}
+            try:
+                for _ in range(args.max_samples):
+                    batch = stream.next_microbatch()
+                    if batch is None:
+                        break
+                    batches += 1
+                    total_tok += int(batch["supervised_tokens"])
+                    for did, cnt in batch["domain_token_counts"].items():
+                        dom_tok[backend.domain_names[int(did)]] += int(cnt)
+            finally:
+                stream.close()
+            dt = max(time.monotonic() - t0, 1e-9)
+            print(
+                json.dumps(
+                    {
+                        "index_dir": str(args.index_dir),
+                        "backend_type": backend.backend_type,
+                        "batches": batches,
+                        "batch_size": args.batch_size,
+                        "seq_len": args.seq_len,
+                        "total_tokens": total_tok,
+                        "elapsed_seconds": dt,
+                        "tokens_per_second": total_tok / dt,
+                        "domain_tokens": dom_tok,
+                        "domain_ratios": {
+                            k: (v / total_tok if total_tok > 0 else 0.0) for k, v in dom_tok.items()
+                        },
+                    },
+                    indent=2,
+                    sort_keys=True,
+                )
+            )
+            return 0
         train_ids = backend.get_split_ids("train")
         plan = generate_epoch_permutation(train_ids, seed=args.seed, epoch=0)
         limit = min(args.max_samples, len(plan.sequence))
@@ -228,6 +345,7 @@ def _cmd_train(args: argparse.Namespace) -> int:
             eval_batch_size=eval_batch_size,
             log_interval=args.log_interval,
             device=device,
+            torch_compile=args.compile,
             use_wandb_offline=args.use_wandb_offline,
             wandb_project=args.wandb_project,
             wandb_run_name=args.wandb_run_name,
@@ -240,6 +358,19 @@ def _cmd_train(args: argparse.Namespace) -> int:
             tokenizer=tokenizer,
             tokenizer_path=args.tokenizer_path,
         ) as backend:
+            parsed_source_weights = _parse_source_weights(args.source_weights, backend.source_names)
+            if parsed_source_weights is not None:
+                trainer_cfg = TrainerConfig(
+                    **{
+                        **trainer_cfg.__dict__,
+                        "source_weights": parsed_source_weights,
+                        "mixing_mode": (
+                            "natural"
+                            if isinstance(backend, ParquetStreamBackend)
+                            else "weighted_with_replacement"
+                        ),
+                    }
+                )
             trainer = IndexedPipelineTrainer(
                 model_config=model_config,
                 trainer_config=trainer_cfg,
@@ -301,6 +432,18 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p_tok.add_argument("--parquet_batch_size", type=int, default=4096)
     p_tok.set_defaults(func=_cmd_prep_tokens)
 
+    p_pq = sub.add_parser(
+        "prep-parquet-stream",
+        help="Scan Parquet footers and create an online row-group streaming manifest + frozen validation docs",
+    )
+    p_pq.add_argument("--input", action="append", required=True, help="file_or_dir[::source_name[::domain]]")
+    p_pq.add_argument("--out_dir", required=True)
+    p_pq.add_argument("--text_column", default="text")
+    p_pq.add_argument("--val_holdout_files", type=int, default=1)
+    p_pq.add_argument("--val_docs_per_source", type=int, default=512)
+    p_pq.add_argument("--split_seed", type=int, default=1337)
+    p_pq.set_defaults(func=_cmd_prep_parquet_stream)
+
     p_elig = sub.add_parser("eligibility", help="Build frozen tokenizer eligibility table")
     p_elig.add_argument("--index_dir", required=True)
     p_elig.add_argument("--tokenizer_path", required=True)
@@ -316,6 +459,9 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p_bench.add_argument("--num_workers", type=int, default=4)
     p_bench.add_argument("--max_inflight", type=int, default=32)
     p_bench.add_argument("--seed", type=int, default=1337)
+    p_bench.add_argument("--batch_size", type=int, default=16)
+    p_bench.add_argument("--seq_len", type=int, default=2048)
+    p_bench.add_argument("--source_weights", default=None)
     p_bench.set_defaults(func=_cmd_bench_io)
 
     p_train = sub.add_parser("train", help="Run indexed pretrain/SFT training (single-process or torchrun DDP)")
@@ -361,6 +507,12 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p_train.add_argument("--wandb_run_name", default=None)
     p_train.add_argument("--wandb_run_id", default=None)
     p_train.add_argument("--device", default=None)
+    p_train.add_argument(
+        "--source_weights",
+        default=None,
+        help="Optional comma-separated source weights, e.g. 'fineweb-edu-dedup=0.85,cosmopedia-v2=0.15'",
+    )
+    p_train.add_argument("--compile", action="store_true", help="Enable torch.compile on the training model")
     p_train.set_defaults(func=_cmd_train)
 
     return parser.parse_args(argv)
