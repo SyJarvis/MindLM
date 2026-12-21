@@ -125,6 +125,58 @@ class MaskedLossTest(unittest.TestCase):
         self.assertTrue(torch.isfinite(hidden.grad).all())
         self.assertTrue(torch.isfinite(head.weight.grad).all())
 
+    def test_lm_head_all_supervised_fast_path_matches_masked_loss_and_grads(self):
+        torch.manual_seed(11)
+        hidden = torch.randn(2, 7, 8, requires_grad=True)
+        head = torch.nn.Linear(8, 31, bias=False)
+        ref_hidden = hidden.detach().clone().requires_grad_()
+        ref_head = copy.deepcopy(head)
+        targets = torch.randint(31, (2, 7))
+        mask = torch.ones(2, 7)
+
+        saved = []
+
+        def pack(tensor):
+            saved.append(tuple(tensor.shape))
+            return tensor
+
+        with torch.autograd.graph.saved_tensors_hooks(pack, lambda tensor: tensor):
+            fast = training_utils.masked_lm_head_loss(
+                head, hidden, targets, mask, chunk_tokens=3, reduction="sum", all_supervised=True,
+            )
+        self.assertFalse([shape for shape in saved if len(shape) >= 2 and shape[-1] == 31], saved)
+        expected = training_utils.masked_lm_head_loss(
+            ref_head, ref_hidden, targets, mask, chunk_tokens=3, reduction="sum", all_supervised=False,
+        )
+        torch.testing.assert_close(fast, expected)
+        fast.backward()
+        expected.backward()
+        torch.testing.assert_close(hidden.grad, ref_hidden.grad)
+        torch.testing.assert_close(head.weight.grad, ref_head.weight.grad)
+
+    def test_lm_head_fused_ce_handles_ignore_index_and_mean_reduction(self):
+        torch.manual_seed(17)
+        hidden = torch.randn(2, 7, 8, requires_grad=True)
+        head = torch.nn.Linear(8, 31, bias=False)
+        ref_hidden = hidden.detach().clone().requires_grad_()
+        ref_head = copy.deepcopy(head)
+        targets = torch.randint(31, (2, 7))
+        targets[0, 2] = -100
+        targets[1, 5] = -100
+        mask = torch.ones(2, 7)
+
+        fast = training_utils.masked_lm_head_loss(
+            head, hidden, targets, mask, chunk_tokens=3, reduction="mean", all_supervised=True,
+        )
+        expected = F.cross_entropy(
+            ref_head(ref_hidden).reshape(-1, 31), targets.reshape(-1), ignore_index=-100, reduction="sum",
+        ) / float(targets.numel())
+        torch.testing.assert_close(fast, expected)
+        fast.backward()
+        expected.backward()
+        torch.testing.assert_close(hidden.grad, ref_hidden.grad)
+        torch.testing.assert_close(head.weight.grad, ref_head.weight.grad)
+
     def test_language_model_loss_excludes_unsupervised_tokens(self):
         logits = torch.tensor([[[2.0, 0.0], [0.0, 2.0]]])
         targets = torch.tensor([[0, 1]])
