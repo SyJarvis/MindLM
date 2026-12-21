@@ -23,8 +23,137 @@ except ImportError:  # pragma: no cover - fla is an optional acceleration dep
 
 try:
     from flash_attn.cute import flash_attn_func as _flash_attn_4
+    from flash_attn.cute.interface import (
+        _flash_attn_fwd as _flash_attn_4_fwd,
+        _flash_attn_bwd as _flash_attn_4_bwd,
+    )
 except ImportError:  # pragma: no cover - FA4 is an optional CUDA dependency
     _flash_attn_4 = None
+    _flash_attn_4_fwd = None
+    _flash_attn_4_bwd = None
+
+_ORIG_FLASH_ATTN_4 = _flash_attn_4
+
+
+def _disable_compile(fn):
+    compiler = getattr(torch, "compiler", None)
+    return compiler.disable(fn) if compiler is not None and hasattr(compiler, "disable") else fn
+
+
+def _register_fa4_custom_ops() -> bool:
+    if (
+        _flash_attn_4_fwd is None
+        or _flash_attn_4_bwd is None
+        or not hasattr(torch, "library")
+        or not hasattr(torch.library, "custom_op")
+    ):
+        return False
+    ns = getattr(torch.ops, "mindlm", None)
+    if ns is not None and hasattr(ns, "flash_attn_4_causal_fwd"):
+        return True
+
+    @torch.library.custom_op("mindlm::flash_attn_4_causal_fwd", mutates_args=())
+    def _mindlm_fa4_causal_fwd(
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        out, lse, _p, _row_max = _flash_attn_4_fwd(
+            query, key, value, causal=True, return_lse=True,
+        )
+        return out, lse
+
+    @_mindlm_fa4_causal_fwd.register_fake
+    def _(
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        bsz, seqlen_q, n_heads, _ = query.shape
+        head_dim_v = value.shape[-1]
+        out = query.new_empty((bsz, seqlen_q, n_heads, head_dim_v))
+        lse = query.new_empty((bsz, n_heads, seqlen_q), dtype=torch.float32)
+        return out, lse
+
+    @torch.library.custom_op("mindlm::flash_attn_4_causal_bwd", mutates_args=())
+    def _mindlm_fa4_causal_bwd(
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        out: torch.Tensor,
+        dout: torch.Tensor,
+        lse: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        dq, dk, dv = _flash_attn_4_bwd(
+            query,
+            key,
+            value,
+            out,
+            dout.contiguous(),
+            lse,
+            softmax_scale=None,
+            causal=True,
+        )
+        return dq, dk, dv
+
+    @_mindlm_fa4_causal_bwd.register_fake
+    def _(
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        out: torch.Tensor,
+        dout: torch.Tensor,
+        lse: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return torch.empty_like(query), torch.empty_like(key), torch.empty_like(value)
+
+    def _fa4_setup_context(ctx, inputs, output):
+        query, key, value = inputs
+        out, lse = output
+        ctx.save_for_backward(query, key, value, out, lse)
+
+    def _fa4_backward(ctx, dout, _dlse):
+        query, key, value, out, lse = ctx.saved_tensors
+        if dout is None:
+            dout = torch.zeros_like(out)
+        dq, dk, dv = torch.ops.mindlm.flash_attn_4_causal_bwd(
+            query, key, value, out, dout, lse,
+        )
+        return dq, dk, dv
+
+    _mindlm_fa4_causal_fwd.register_autograd(_fa4_backward, setup_context=_fa4_setup_context)
+    return True
+
+
+_FA4_CUSTOM_OP_READY = _register_fa4_custom_ops()
+
+
+@_disable_compile
+def _call_fla_chunk_gdr(query, key, value, g, beta, scale, chunk_size, initial_state, return_state):
+    return _fla_chunk_gdr(
+        query,
+        key,
+        value,
+        g,
+        beta,
+        scale=scale,
+        use_qk_l2norm_in_kernel=True,
+        chunk_size=chunk_size,
+        initial_state=initial_state,
+        output_final_state=return_state,
+    )
+
+
+@_disable_compile
+def _call_flash_attn_4_eager(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor) -> torch.Tensor:
+    output, _lse = _flash_attn_4(query, key, value, causal=True)
+    return output
+
+
+def _call_flash_attn_4(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor) -> torch.Tensor:
+    if _FA4_CUSTOM_OP_READY and _flash_attn_4 is _ORIG_FLASH_ATTN_4:
+        return torch.ops.mindlm.flash_attn_4_causal_fwd(query, key, value)[0]
+    return _call_flash_attn_4_eager(query, key, value)
 
 @dataclass(frozen=True)
 class AttentionCache:
@@ -73,8 +202,19 @@ class RMSNorm(nn.Module):
         return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
 
     def forward(self, x):
-        output = self._norm(x.float()).type_as(x)
-        return output * self.weight
+        out_dtype = (
+            torch.get_autocast_dtype(x.device.type)
+            if torch.is_autocast_enabled(x.device.type)
+            else x.dtype
+        )
+        return (self._norm(x.float()) * self.weight.float()).to(out_dtype)
+
+def precompute_rope_cos_sin(dim: int, end: int, theta: float = 10000.0, device=None) -> Tuple[torch.Tensor, torch.Tensor]:
+    """预计算实数形式的旋转位置编码 (cos, sin)，供 torch.compile / Inductor 直接融合。"""
+    freqs = 1.0 / (theta ** (torch.arange(0, dim, 2, device=device)[: (dim // 2)].float() / dim))
+    t = torch.arange(end, device=freqs.device)
+    freqs = torch.outer(t, freqs).float()
+    return torch.cos(freqs), torch.sin(freqs)
 
 def precompute_pos_cis(dim: int, end: int, theta: float = 10000.0, device=None):
     """预计算旋转位置编码"""
@@ -84,21 +224,25 @@ def precompute_pos_cis(dim: int, end: int, theta: float = 10000.0, device=None):
     pos_cis = torch.polar(torch.ones_like(freqs), freqs)
     return pos_cis
 
-def apply_rotary_emb(xq, xk, pos_cis):
-    """应用旋转位置编码"""
-    def unite_shape(pos_cis, x):
-        ndim = x.ndim
-        assert 0 <= 1 < ndim
-        assert pos_cis.shape == (x.shape[1], x.shape[-1])
-        shape = [d if i == 1 or i == ndim - 1 else 1 for i, d in enumerate(x.shape)]
-        return pos_cis.view(*shape)
+def _rotate_real(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    x_f = x.float()
+    a = x_f[..., 0::2]
+    b = x_f[..., 1::2]
+    ndim = a.ndim
+    assert 0 <= 1 < ndim
+    assert cos.shape == (a.shape[1], a.shape[-1])
+    shape = [d if i == 1 or i == ndim - 1 else 1 for i, d in enumerate(a.shape)]
+    c = cos.view(*shape)
+    s = sin.view(*shape)
+    return torch.stack((a * c - b * s, a * s + b * c), dim=-1).flatten(-2).type_as(x)
 
-    xq_ = torch.view_as_complex(xq.float().reshape(*xq.shape[:-1], -1, 2))
-    xk_ = torch.view_as_complex(xk.float().reshape(*xk.shape[:-1], -1, 2))
-    pos_cis = unite_shape(pos_cis, xq_)
-    xq_out = torch.view_as_real(xq_ * pos_cis).flatten(3)
-    xk_out = torch.view_as_real(xk_ * pos_cis).flatten(3)
-    return xq_out.type_as(xq), xk_out.type_as(xk)
+def apply_rotary_emb(xq, xk, pos_cis):
+    """应用旋转位置编码（相邻维度配对的实数等价实现，兼容 complex64 pos_cis 与 (cos, sin) 元组）。"""
+    if isinstance(pos_cis, tuple):
+        cos, sin = pos_cis
+    else:
+        cos, sin = pos_cis.real, pos_cis.imag
+    return _rotate_real(xq, cos, sin), _rotate_real(xk, cos, sin)
 
 def repeat_kv(x: torch.Tensor, n_rep: int) -> torch.Tensor:
     """重复KV头"""
@@ -165,8 +309,7 @@ class Attention(nn.Module):
             raise ValueError("flash_attn_4 does not support nonzero attention dropout during training")
         if query.dtype not in (torch.float16, torch.bfloat16):
             raise ValueError("flash_attn_4 requires float16 or bfloat16 inputs")
-        output, _lse = _flash_attn_4(query, key, value, causal=True)
-        return output
+        return _call_flash_attn_4(query, key, value)
 
     def forward(self, x: torch.Tensor, pos_cis: torch.Tensor, past_key_value=None, use_cache=False):
         bsz, seqlen, _ = x.shape
@@ -459,17 +602,16 @@ class GatedDeltaNet(nn.Module):
             )
         output_dtype = query.dtype
         scale = query.shape[-1] ** -0.5
-        out = _fla_chunk_gdr(
+        out = _call_fla_chunk_gdr(
             query,
             key,
             value,
             g.float(),
             beta.float(),
-            scale=scale,
-            use_qk_l2norm_in_kernel=True,
-            chunk_size=self.chunk_size,
-            initial_state=initial_state,
-            output_final_state=return_state,
+            scale,
+            self.chunk_size,
+            initial_state,
+            return_state,
         )
         if return_state:
             if not isinstance(out, tuple) or len(out) != 2 or out[1] is None:
@@ -547,9 +689,13 @@ class MoEGate(nn.Module):
 
 
 class MOEFeedForward(nn.Module):
-    """Dropless reference MoE with independently sized shared and routed experts."""
+    """Dropless MoE with CUDA grouped_mm acceleration and reference fallback."""
     def __init__(self, args):
         super().__init__()
+        self.dim = args.dim
+        self.n_routed_experts = args.n_routed_experts
+        self.moe_intermediate_size = args.moe_intermediate_size
+        self.dropout = args.dropout
         self.experts = nn.ModuleList([
             FeedForward(args.dim, args.moe_intermediate_size, args.multiple_of, args.dropout)
             for _ in range(args.n_routed_experts)
@@ -560,19 +706,63 @@ class MOEFeedForward(nn.Module):
             if args.n_shared_experts else None
         )
 
+    def _can_use_grouped_mm(self, x: torch.Tensor) -> bool:
+        if not x.is_cuda or not hasattr(torch, "_grouped_mm"):
+            return False
+        if self.dropout != 0.0 or x.numel() == 0:
+            return False
+        # H100 CUTLASS BF16 grouped_mm requires 16-byte (8-element) inner-dimension alignment.
+        if (self.dim % 8) != 0 or (self.moe_intermediate_size % 8) != 0:
+            return False
+        if x.dtype == torch.bfloat16:
+            return True
+        return torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") == torch.bfloat16
+
+    def _forward_grouped_mm(self, x: torch.Tensor, topk_idx: torch.Tensor, topk_weight: torch.Tensor) -> torch.Tensor:
+        flat_x = x.reshape(-1, x.shape[-1])
+        routes = topk_idx.reshape(-1)
+        order = torch.argsort(routes.to(torch.int32), stable=False)
+        counts = torch.zeros(self.n_routed_experts, device=x.device, dtype=torch.int32)
+        counts.scatter_add_(
+            0,
+            routes.to(torch.int64),
+            torch.ones(routes.numel(), device=x.device, dtype=torch.int32),
+        )
+        offs = counts.cumsum(0, dtype=torch.int32)
+        tokens = order // topk_idx.shape[-1]
+        grouped_x = flat_x[tokens].to(torch.bfloat16)
+
+        w1_bf16 = torch.stack([expert.w1.weight.to(torch.bfloat16) for expert in self.experts], dim=0)
+        w3_bf16 = torch.stack([expert.w3.weight.to(torch.bfloat16) for expert in self.experts], dim=0)
+        w13_bf16 = torch.cat((w1_bf16, w3_bf16), dim=1)
+        w2_bf16 = torch.stack([expert.w2.weight.to(torch.bfloat16) for expert in self.experts], dim=0)
+
+        gate_up = torch._grouped_mm(grouped_x, w13_bf16.transpose(1, 2), offs=offs)
+        gate, up = gate_up.chunk(2, dim=-1)
+        hidden = F.silu(gate) * up
+        grouped_y = torch._grouped_mm(hidden, w2_bf16.transpose(1, 2), offs=offs)
+
+        weights = topk_weight.reshape(-1)[order].unsqueeze(-1)
+        output = torch.zeros(flat_x.shape, device=x.device, dtype=torch.float32)
+        output.index_add_(0, tokens, grouped_y.float() * weights)
+        return output.reshape_as(x).to(x.dtype)
+
     def forward(self, x):
         topk_idx, topk_weight, aux_loss = self.gate(x)
-        flat_x = x.reshape(-1, x.shape[-1])
-        accumulator_dtype = torch.float32 if x.dtype in (torch.float16, torch.bfloat16) else x.dtype
-        output = torch.zeros(flat_x.shape, device=x.device, dtype=accumulator_dtype)
-        for index, expert in enumerate(self.experts):
-            token_indices, slots = torch.where(topk_idx == index)
-            if token_indices.numel() == 0:
-                continue
-            expert_output = expert(flat_x[token_indices]).to(accumulator_dtype)
-            weights = topk_weight[token_indices, slots].to(accumulator_dtype)
-            output.index_add_(0, token_indices, expert_output * weights.unsqueeze(-1))
-        output = output.reshape_as(x).to(x.dtype)
+        if self._can_use_grouped_mm(x):
+            output = self._forward_grouped_mm(x, topk_idx, topk_weight)
+        else:
+            flat_x = x.reshape(-1, x.shape[-1])
+            accumulator_dtype = torch.float32 if x.dtype in (torch.float16, torch.bfloat16) else x.dtype
+            output = torch.zeros(flat_x.shape, device=x.device, dtype=accumulator_dtype)
+            for index, expert in enumerate(self.experts):
+                token_indices, slots = torch.where(topk_idx == index)
+                if token_indices.numel() == 0:
+                    continue
+                expert_output = expert(flat_x[token_indices]).to(accumulator_dtype)
+                weights = topk_weight[token_indices, slots].to(accumulator_dtype)
+                output.index_add_(0, token_indices, expert_output * weights.unsqueeze(-1))
+            output = output.reshape_as(x).to(x.dtype)
         if self.shared_experts is not None:
             output = output + self.shared_experts(x).to(x.dtype)
         return output, aux_loss
@@ -746,6 +936,8 @@ class TransformerBlock(nn.Module):
             dim=args.dim, hidden_dim=args.hidden_dim,
             multiple_of=args.multiple_of, dropout=args.dropout,
         ))
+        self._compiled_block_forward = None
+        self._compiled_input_shape = None
 
     def _block_forward(self, x, pos_cis, past_key_value=None, use_cache=False, return_aux_loss=False):
         """整块前向（attention + FFN），用于 gradient checkpointing。"""
@@ -766,11 +958,20 @@ class TransformerBlock(nn.Module):
         return (result, present, aux_loss) if return_aux_loss else (result, present)
 
     def forward(self, x, pos_cis=None, past_key_value=None, use_cache=False, return_aux_loss=False):
+        block_fn = self._block_forward
+        if (
+            self._compiled_block_forward is not None
+            and self.training
+            and past_key_value is None
+            and not use_cache
+            and (self._compiled_input_shape is None or tuple(x.shape[:2]) == self._compiled_input_shape)
+        ):
+            block_fn = self._compiled_block_forward
         gc = self.args.gradient_checkpointing
         if self.training and (gc == 'all' or (gc == 'linear_attn' and self.layer_type == "linear_attention")):
-            return cp.checkpoint(self._block_forward, x, pos_cis, None, False, return_aux_loss,
+            return cp.checkpoint(block_fn, x, pos_cis, None, False, return_aux_loss,
                                  use_reentrant=False)
-        return self._block_forward(x, pos_cis, past_key_value, use_cache, return_aux_loss)
+        return block_fn(x, pos_cis, past_key_value, use_cache, return_aux_loss)
 
 class MindLM(PreTrainedModel, GenerationMixin):
     """MindLM主模型"""
@@ -798,9 +999,10 @@ class MindLM(PreTrainedModel, GenerationMixin):
         self.tok_embeddings.weight = self.output.weight
 
         self._has_normal_attention = has_normal
-        # Lazy complex RoPE table (cannot be stored in safetensors or preserved
+        # Lazy RoPE tables (cannot be stored in safetensors or preserved
         # by Tensor.to(dtype)); rebuilt on demand from the config.
         self._pos_cis_cache = None
+        self._rope_cos_sin_cache = None
 
         for layer in self.layers:
             projection = layer.attention.out_proj if layer.layer_type == 'linear_attention' else layer.attention.wo
@@ -813,6 +1015,35 @@ class MindLM(PreTrainedModel, GenerationMixin):
         self.apply(self._init_weights)
 
         self.post_init()
+
+    @_disable_compile
+    def _build_rope_cos_sin(self, target):
+        cached = precompute_rope_cos_sin(
+            self.config.dim // self.config.n_heads,
+            self.config.max_seq_len,
+            device=target,
+        )
+        self._rope_cos_sin_cache = cached
+        return cached
+
+    def _rope_cos_sin(self, device=None):
+        if not self._has_normal_attention:
+            return None
+        cached = self._rope_cos_sin_cache
+        if cached is not None and (device is None or cached[0].device == device):
+            return cached
+        target = device if isinstance(device, torch.device) else (
+            torch.device(device) if device is not None else None
+        )
+        if target is None:
+            for parameter in self.parameters():
+                target = parameter.device
+                break
+        if target is None:
+            target = torch.device("cpu")
+        if cached is not None and cached[0].device == target:
+            return cached
+        return self._build_rope_cos_sin(target)
 
     def _pos_cis(self, device=None):
         if not self._has_normal_attention:
@@ -934,12 +1165,17 @@ class MindLM(PreTrainedModel, GenerationMixin):
             )
         self._validate_attention_mask(attention_mask, bsz, total_length)
         h = self.tok_embeddings(input_ids)
+        if torch.is_autocast_enabled(h.device.type):
+            h = h.to(torch.get_autocast_dtype(h.device.type))
         h = self.dropout(h)
 
         pos_cis = None
-        pos_cis_table = self._pos_cis(input_ids.device)
-        if pos_cis_table is not None:
-            pos_cis = pos_cis_table[past_length:total_length]
+        rope_cos_sin = self._rope_cos_sin(input_ids.device)
+        if rope_cos_sin is not None:
+            pos_cis = (
+                rope_cos_sin[0][past_length:total_length],
+                rope_cos_sin[1][past_length:total_length],
+            )
 
         presents = []
         auxiliary_losses = []
