@@ -3,17 +3,26 @@
 import csv
 import hashlib
 import json
+from functools import lru_cache
 from pathlib import Path
 import random
+import threading
 
 import torch
 from torch.utils.data import IterableDataset, get_worker_info
 
 
-RENDERER_VERSION = 3
+RENDERER_VERSION = 4
 REASONING_POLICY = "final_answer_and_tool_calls_only"
 ASSISTANT_HEADER = "<s>assistant\n"
 TURN_END = "</s>"
+
+# Transformers' Jinja AssistantTracker stores per-render state on the shared
+# compiled template's environment, so concurrent apply_chat_template calls from
+# the prefetch thread pool race and raise "AssistantTracker should not be
+# reused before closed". Serialize the template render while keeping tokenizer
+# encoding concurrent (the Rust tokenizer releases the GIL).
+_CHAT_TEMPLATE_LOCK = threading.Lock()
 
 
 class ToolsParseError(ValueError):
@@ -136,6 +145,34 @@ def render_row(tokenizer, messages, tools=None):
     return text, tokenizer(text, add_special_tokens=False).input_ids
 
 
+@lru_cache(maxsize=4)
+def supervision_chat_template(template):
+    """Annotate the frozen Qwen3 template in memory without changing its text.
+
+    Fail closed for unknown unannotated templates: role-boundary rewrites are
+    specific to this reviewed template, never searches for answer text.
+    """
+    if "{% generation" in template or "{%- generation" in template:
+        return template
+    expected = "a55ee1b1660128b7098723e0abcd92caa0788061051c62d51cbe87d9cf1974d8"
+    if hashlib.sha256(template.encode()).hexdigest() != expected:
+        raise ValueError("unsupported SFT chat template without generation annotations")
+    replacements = [
+        ("{{- '<|im_start|>' + message.role + '\\n<think>\\n' + reasoning_content.strip('\\n') + '\\n</think>\\n\\n' + content.lstrip('\\n') }}",
+         "{{- '<|im_start|>' + message.role + '\\n<think>\\n' + reasoning_content.strip('\\n') + '\\n</think>\\n\\n' }}{% generation %}{{- content.lstrip('\\n') }}{% endgeneration %}"),
+        ("{{- '<|im_start|>' + message.role + '\\n' + content }}",
+         "{{- '<|im_start|>' + message.role + '\\n' }}{% generation %}{{- content }}{% endgeneration %}"),
+        ("{%- if message.tool_calls %}", "{% generation %}{%- if message.tool_calls %}"),
+        ("{{- '<|im_end|>\\n' }}\n    {%- elif message.role == \"tool\" %}",
+         "{{- '<|im_end|>' }}{% endgeneration %}{{- '\\n' }}\n    {%- elif message.role == \"tool\" %}"),
+    ]
+    for old, new in replacements:
+        if old not in template:
+            raise ValueError("Qwen3 supervision annotation anchor missing")
+        template = template.replace(old, new)
+    return template
+
+
 def encode_sft_record(tokenizer, messages, tools=None):
     """Return tokens and target-coordinate assistant spans from template roles.
 
@@ -146,10 +183,12 @@ def encode_sft_record(tokenizer, messages, tools=None):
     if not any(message["role"] == "assistant" and (message["content"].strip() or message.get("tool_calls"))
                for message in messages):
         raise EmptyAssistantAnswerError("record contains no non-empty assistant answer or tool call")
-    encoded = tokenizer.apply_chat_template(
-        messages, tools=tools, tokenize=True, add_generation_prompt=False,
-        return_dict=True, return_assistant_tokens_mask=True,
-    )
+    with _CHAT_TEMPLATE_LOCK:
+        encoded = tokenizer.apply_chat_template(
+            messages, tools=tools, tokenize=True, add_generation_prompt=False,
+            chat_template=supervision_chat_template(tokenizer.chat_template),
+            return_dict=True, return_assistant_tokens_mask=True,
+        )
     ids = encoded["input_ids"]
     mask = encoded["assistant_masks"][1:]
     spans = []

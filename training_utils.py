@@ -11,6 +11,15 @@ from torch.utils.data import Sampler
 from torch.utils.checkpoint import checkpoint
 
 
+MOE_CONFIG_FIELDS = (
+    "use_moe", "first_k_dense_replace", "moe_layer_freq", "n_routed_experts",
+    "num_experts_per_tok", "n_shared_experts", "moe_intermediate_size",
+    "shared_expert_intermediate_size", "scoring_func", "norm_topk_prob",
+    "routed_scaling_factor", "router_bias", "router_dtype", "aux_loss_alpha",
+    "seq_aux", "drop_tokens",
+)
+
+
 def cosine_learning_rate(step, total_steps, warmup_steps, base_lr, min_lr_ratio=0.1):
     """Warmup followed by cosine decay, shared by all training entry points."""
     if warmup_steps < 0 or total_steps < 1 or base_lr <= 0:
@@ -21,6 +30,42 @@ def cosine_learning_rate(step, total_steps, warmup_steps, base_lr, min_lr_ratio=
     progress = min(max((step - warmup_steps) / decay_steps, 0.0), 1.0)
     min_lr = base_lr * min_lr_ratio
     return min_lr + 0.5 * (1.0 + math.cos(math.pi * progress)) * (base_lr - min_lr)
+
+
+def wsd_learning_rate(
+    step,
+    total_steps,
+    warmup_steps,
+    decay_steps,
+    base_lr,
+    min_lr_ratio=0.02,
+    decay_shape="inv_sqrt",
+):
+    """Warmup-Stable-Decay schedule; decay_steps=0 keeps LR constant after warmup."""
+    if warmup_steps < 0 or total_steps < 1 or decay_steps < 0 or base_lr <= 0:
+        raise ValueError(
+            "total_steps must be positive, warmup_steps and decay_steps non-negative, and base_lr positive"
+        )
+    if not (0.0 <= min_lr_ratio <= 1.0):
+        raise ValueError("min_lr_ratio must be in [0.0, 1.0]")
+    if decay_shape not in ("inv_sqrt", "linear", "cosine"):
+        raise ValueError(f"unsupported wsd decay_shape: {decay_shape!r}")
+    if warmup_steps > 0 and step < warmup_steps:
+        return float(base_lr * step / warmup_steps)
+    if decay_steps == 0:
+        return float(base_lr)
+    decay_start = max(warmup_steps, total_steps - decay_steps)
+    if step < decay_start:
+        return float(base_lr)
+    progress = min(max((step - decay_start) / max(decay_steps, 1), 0.0), 1.0)
+    min_lr = base_lr * min_lr_ratio
+    if decay_shape == "inv_sqrt":
+        factor = 1.0 - math.sqrt(progress)
+    elif decay_shape == "linear":
+        factor = 1.0 - progress
+    else:
+        factor = 0.5 * (1.0 + math.cos(math.pi * progress))
+    return float(min_lr + (base_lr - min_lr) * factor)
 
 try:
     from .mindlm.config import load_config
@@ -160,11 +205,92 @@ def save_training_checkpoint(path, model, optimizer, scaler, config, epoch, step
             os.unlink(temporary)
 
 
-def masked_lm_head_loss(lm_head, hidden_states, targets, loss_mask, chunk_tokens: int = 256, reduction="mean"):
+class _FusedChunkedLinearCE(torch.autograd.Function):
+    """Chunked linear + FP32 cross-entropy without activation-checkpoint recompute.
+
+    Computes logits, loss, dh, and dw in a single pass over chunks so vocab-sized
+    logits are never retained across chunks and lm_head GEMMs are not recomputed
+    during backward. Saves only dh ([N, D]) and dw ([V, D]) for scaling by the
+    upstream scalar gradient.
+    """
+
+    @staticmethod
+    def forward(ctx, flat_h, weight, flat_targets, chunk_tokens: int):
+        total_tokens = flat_h.size(0)
+        device = flat_h.device
+        compute_dtype = (
+            torch.get_autocast_dtype(device.type)
+            if torch.is_autocast_enabled(device.type)
+            else flat_h.dtype
+        )
+        need_dh = ctx.needs_input_grad[0]
+        need_dw = ctx.needs_input_grad[1]
+        need_grad = need_dh or need_dw
+
+        with torch.no_grad():
+            w_mat = weight.to(compute_dtype)
+            dh = torch.empty_like(flat_h) if need_dh else None
+            dw = torch.zeros(weight.shape, device=device, dtype=torch.float32) if need_dw else None
+            loss_sum = flat_h.new_zeros((), dtype=torch.float32)
+
+            for start in range(0, total_tokens, chunk_tokens):
+                end = min(start + chunk_tokens, total_tokens)
+                h_c = flat_h[start:end].to(compute_dtype)
+                t_c = flat_targets[start:end]
+
+                logits_f = F.linear(h_c, w_mat).float()
+                valid = t_c != -100
+                safe_t = torch.where(valid, t_c, torch.zeros_like(t_c))
+                log_probs = F.log_softmax(logits_f, dim=-1)
+                del logits_f
+
+                nll = -log_probs.gather(1, safe_t.unsqueeze(1)).squeeze(1)
+                valid_f = valid.to(dtype=torch.float32)
+                loss_sum = loss_sum + (nll * valid_f).sum()
+
+                if need_grad:
+                    probs = log_probs.exp_()
+                    probs.mul_(valid_f.unsqueeze(1))
+                    probs.scatter_add_(1, safe_t.unsqueeze(1), (-valid_f).unsqueeze(1))
+                    g_c = probs.to(compute_dtype)
+                    del probs
+                    if need_dh:
+                        dh[start:end] = torch.matmul(g_c, w_mat).to(flat_h.dtype)
+                    if need_dw:
+                        dw.add_(torch.matmul(g_c.transpose(0, 1), h_c).float())
+                    del g_c
+                else:
+                    del log_probs
+
+        ctx.weight_dtype = weight.dtype
+        ctx.save_for_backward(dh, dw)
+        return loss_sum
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        dh, dw = ctx.saved_tensors
+        g = grad_output.to(dtype=torch.float32)
+        dh_out = (dh * g.to(dh.dtype)) if dh is not None else None
+        dw_out = (dw * g).to(ctx.weight_dtype) if dw is not None else None
+        return dh_out, dw_out, None, None
+
+
+def masked_lm_head_loss(
+    lm_head,
+    hidden_states,
+    targets,
+    loss_mask,
+    chunk_tokens: int = 256,
+    reduction="mean",
+    all_supervised: bool = False,
+):
     """Masked CE computed by applying ``lm_head`` per chunk of hidden states.
 
     Select supervised hidden states before the head, and checkpoint the head
     and fp32 CE together so vocabulary-sized intermediates are not retained.
+    When ``all_supervised=True`` (known on CPU for full packed pretrain batches),
+    skips ``mask_sum.item()`` and ``torch.nonzero()`` GPU->CPU syncs and runs
+    single-pass fused chunked linear CE without recomputing logits in backward.
     """
     if chunk_tokens < 1:
         raise ValueError("chunk_tokens must be positive")
@@ -172,6 +298,32 @@ def masked_lm_head_loss(lm_head, hidden_states, targets, loss_mask, chunk_tokens
         raise ValueError("reduction must be 'mean' or 'sum'")
     flat_h = hidden_states.reshape(-1, hidden_states.size(-1))
     flat_targets = targets.reshape(-1)
+    if all_supervised:
+        total_tokens = flat_h.size(0)
+        if total_tokens == 0:
+            zero = flat_h[:0].sum().float()
+            for parameter in lm_head.parameters():
+                zero = zero + parameter.reshape(-1)[:0].sum().float()
+            return zero
+
+        if getattr(lm_head, "bias", None) is None and hasattr(lm_head, "weight"):
+            loss_sum = _FusedChunkedLinearCE.apply(flat_h, lm_head.weight, flat_targets, int(chunk_tokens))
+            return loss_sum if reduction == "sum" else loss_sum / float(total_tokens)
+
+        def full_chunk_loss(hidden_chunk, label_chunk):
+            return F.cross_entropy(lm_head(hidden_chunk).float(), label_chunk, reduction="sum")
+
+        loss_sum = flat_h.new_zeros((), dtype=torch.float32)
+        for start in range(0, total_tokens, chunk_tokens):
+            end = min(start + chunk_tokens, total_tokens)
+            loss_sum = loss_sum + checkpoint(
+                full_chunk_loss,
+                flat_h[start:end],
+                flat_targets[start:end],
+                use_reentrant=False,
+            )
+        return loss_sum if reduction == "sum" else loss_sum / float(total_tokens)
+
     flat_mask = loss_mask.reshape(-1).to(dtype=torch.float32)
     mask_sum = flat_mask.sum()
     if mask_sum.item() == 0:

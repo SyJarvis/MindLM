@@ -32,7 +32,12 @@ def document_keys(text, seed, prefix_chars, heldout_ppm):
 
 
 def resolve_boundary_token(tokenizer, requested=None):
-    token = tokenizer.eos_token if requested is None else requested
+    if requested is None:
+        # Qwen separates raw-document termination from chat-message EOS.
+        special_tokens = getattr(tokenizer, "all_special_tokens", [])
+        token = "<|endoftext|>" if "<|endoftext|>" in special_tokens else tokenizer.eos_token
+    else:
+        token = requested
     if not isinstance(token, str) or not token or token not in tokenizer.get_vocab():
         raise ValueError(f"tokenizer does not contain boundary token {token!r}")
     token_id = tokenizer.convert_tokens_to_ids(token)
@@ -113,7 +118,7 @@ class StreamingPretrainLoader:
         self.heldout_ppm = heldout_ppm
         self.vocab_size = len(tokenizer)
         if boundary_token_id is None:
-            boundary_token_id = tokenizer.eos_token_id
+            _, boundary_token_id = resolve_boundary_token(tokenizer)
         StreamPacker(seq_len, self.vocab_size, boundary_token_id)
         self.boundary_token_id = boundary_token_id
         self.window_rows = window_rows

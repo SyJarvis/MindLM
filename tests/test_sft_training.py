@@ -143,6 +143,53 @@ class SFTTrainingTest(unittest.TestCase):
             self.assertTrue(checkpoint["epoch_complete"])
             self.assertEqual(checkpoint["step"], 2)
 
+    def test_moe_grouped_loss_reductions_gradients_and_empty_supervision(self):
+        torch.manual_seed(232)
+        config = self.make_config().to_dict()
+        config.update(use_moe=True, n_routed_experts=8, num_experts_per_tok=2,
+                      n_shared_experts=1, moe_intermediate_size=12,
+                      shared_expert_intermediate_size=20, aux_loss_alpha=0.1,
+                      gradient_checkpointing="all")
+        model = MindLM(MindLMConfig(**config)).train()
+        inputs = torch.randint(32, (2, 5))
+        targets = torch.randint(32, inputs.shape)
+        mask = torch.tensor([[0, 0, 1, 1, 1], [0, 0, 0, 0, 1]])
+        for reduction in ("sum", "mean"):
+            with self.subTest(reduction=reduction):
+                model.zero_grad(set_to_none=True)
+                output = model(input_ids=inputs)
+                ce = F.cross_entropy(output.logits[mask.bool()], targets[mask.bool()], reduction=reduction)
+                weight = mask.sum() if reduction == "sum" else 1
+                expected = ce + weight * output.aux_loss
+                expected.backward()
+                gradients = {name: parameter.grad.clone() if parameter.grad is not None else None
+                             for name, parameter in model.named_parameters()}
+                model.zero_grad(set_to_none=True)
+                actual = trainer.grouped_forward_loss(model, inputs, targets, mask, 2, reduction)
+                torch.testing.assert_close(actual, expected)
+                actual.backward()
+                for name, parameter in model.named_parameters():
+                    torch.testing.assert_close(parameter.grad, gradients[name], rtol=3e-5, atol=2e-6)
+                model.zero_grad(set_to_none=True)
+                empty = trainer.grouped_forward_loss(model, inputs, targets, torch.zeros_like(mask), 2, reduction)
+                self.assertEqual(empty.item(), 0)
+                empty.backward()
+                self.assertTrue(all(p.grad is None or not p.grad.count_nonzero() for p in model.parameters()))
+
+    def test_moe_resume_rejects_changed_routing_with_identical_weight_shapes(self):
+        config_dict = self.make_config().to_dict()
+        config_dict.update(use_moe=True, n_routed_experts=8, num_experts_per_tok=2,
+                           n_shared_experts=1, moe_intermediate_size=12,
+                           shared_expert_intermediate_size=20)
+        config = MindLMConfig(**config_dict)
+        with tempfile.TemporaryDirectory() as directory:
+            inputs = self.make_inputs(directory, config)
+            path, _, _, _, _ = self.run_training(Path(directory) / "partial", config, inputs, limit=1)
+            changed = copy.deepcopy(config)
+            changed.num_experts_per_tok = 3
+            with self.assertRaisesRegex(ValueError, "checkpoint model config mismatch"):
+                self.run_training(Path(directory) / "wrong_routing", changed, inputs, resume=path)
+
     def test_resume_matches_uninterrupted_training_including_dropout_and_sampling(self):
         config = self.make_config(dropout=0.2)
         with tempfile.TemporaryDirectory() as directory:
