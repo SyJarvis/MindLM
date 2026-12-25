@@ -41,6 +41,6 @@
 
 以下相对链接指向两端共有的项目文件；CSV 中 `local:` 表示本地资料，`ssh60:` 表示服务器资料，远端路径不表示本地存在。
 
-- [当前模型配置](../../../config/mindlm_0.2b_gdn.json)、[缓存实现](../../../modeling_mindlm.py)、[闭环测试](../../../tests/test_tool_loop.py)、[闭环入口](../../../eval/eval_sft_tool_loop.py)。
+- [当前模型配置](../../../config/mindlm_0.2b_gdn.json)、[缓存实现](../../../mindlm/modeling_mindlm.py)。
 - [MiniCPM 训练说明](../../../../MindLM-MiniCPM5/docs/minicpm5_sft.md)、[独立评测合同](../../../../MindLM-MiniCPM5/docs/minicpm5_eval.md)、[v1 结果](../../../runs/minicpm5_eval_v1_20260929T095427Z/report.md)、[token100 对照](../../../runs/minicpm5_token100_control_20260930T091217Z/report.md)、[format200 结果](../../../runs/minicpm5_format_pilot_20261002T155024Z/report.md)。
 - [repair v2 历史训练记录](../../training/sft_tool_repair_training_record.md)、[10 月 3 日改进计划与后续实验](../../training/tool_call_improvement_plan.md)。其中“未实现 cache”已经过时，“起点错了”与后半段 from_e2 结果矛盾，容量与退化机制判断仍属假设；当前配置文件数量也与旧 README 枚举不同。

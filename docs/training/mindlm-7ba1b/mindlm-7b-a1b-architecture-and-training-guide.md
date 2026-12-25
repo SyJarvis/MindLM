@@ -18,9 +18,9 @@
 
 ## 2. 模型结构图
 
-![MindLM-7B-A1B Architecture](./mindlm-7b-a1b-architecture.png)
+![MindLM-7B-A1B Architecture (v2)](./mindlm-7b-a1b-architecture-v2.png)
 
-> 高清矢量版本见 [mindlm-7b-a1b-architecture.svg](./mindlm-7b-a1b-architecture.svg)。下文 ASCII 图按主训练单卡 microbatch 规格（`B=16, T=2048, D=2048`）标注精确张量形状。
+> 高清矢量版本见 [mindlm-7b-a1b-architecture-v2.svg](./mindlm-7b-a1b-architecture-v2.svg)（历史 v1 版本保留于 [mindlm-7b-a1b-architecture.png](./mindlm-7b-a1b-architecture.png) / [mindlm-7b-a1b-architecture.svg](./mindlm-7b-a1b-architecture.svg)）。下文 ASCII 图按主训练单卡 microbatch 规格（`B=16, T=2048, D=2048`）标注精确张量形状。
 
 ### 2.1 全模型宏观拓扑图
 
