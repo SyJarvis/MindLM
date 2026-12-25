@@ -54,7 +54,33 @@ from pipeline.sampling import (
     build_epoch_source_schedule,
     shard_epoch_sequence,
 )
-from training_utils import cosine_learning_rate, masked_lm_head_loss
+from training_utils import cosine_learning_rate, masked_lm_head_loss, wsd_learning_rate
+
+_LR_SCHEDULE_OVERRIDE_KEYS = (
+    "lr_schedule",
+    "wsd_decay_updates",
+    "wsd_decay_shape",
+    "schedule_updates",
+    "warmup_updates",
+    "learning_rate",
+    "min_lr_ratio",
+)
+_ACCUMULATION_OVERRIDE_KEYS = ("accumulation_steps",)
+
+
+def _strip_contract_training_keys(
+    contract: Mapping[str, Any],
+    keys_to_ignore: Sequence[str],
+) -> dict[str, Any]:
+    """Return a shallow contract copy with specified ``training`` keys omitted."""
+    if not keys_to_ignore:
+        return dict(contract)
+    out = dict(contract)
+    training = out.get("training")
+    if isinstance(training, Mapping):
+        ignore = set(keys_to_ignore)
+        out["training"] = {k: v for k, v in training.items() if k not in ignore}
+    return out
 
 
 @dataclass
@@ -71,6 +97,9 @@ class TrainerConfig:
     warmup_updates: int = 10
     learning_rate: float = 5e-4
     min_lr_ratio: float = 0.1
+    lr_schedule: str = "cosine"  # "cosine" or "wsd"
+    wsd_decay_updates: int = 0  # 0 = indefinite Stable phase
+    wsd_decay_shape: str = "inv_sqrt"  # "inv_sqrt", "linear", or "cosine"
     weight_decay: float = 0.1
     adam_beta1: float = 0.9
     adam_beta2: float = 0.95
@@ -113,8 +142,14 @@ class TrainerConfig:
             raise ValueError("max_updates must be positive or None")
         if self.schedule_updates < 1 or self.warmup_updates < 0:
             raise ValueError("schedule_updates must be positive and warmup_updates non-negative")
-        if self.learning_rate <= 0 or not (0.0 < self.min_lr_ratio <= 1.0):
+        if self.learning_rate <= 0 or not (0.0 <= self.min_lr_ratio <= 1.0):
             raise ValueError("invalid learning_rate or min_lr_ratio")
+        if self.lr_schedule not in ("cosine", "wsd"):
+            raise ValueError(f"unsupported lr_schedule: {self.lr_schedule!r}")
+        if self.wsd_decay_updates < 0:
+            raise ValueError("wsd_decay_updates must be non-negative")
+        if self.wsd_decay_shape not in ("inv_sqrt", "linear", "cosine"):
+            raise ValueError(f"unsupported wsd_decay_shape: {self.wsd_decay_shape!r}")
         if not (0.0 <= self.adam_beta1 < 1.0) or not (0.0 <= self.adam_beta2 < 1.0):
             raise ValueError("adam_beta1 and adam_beta2 must be in [0, 1)")
         if self.zero_stage not in (0, 1):
@@ -782,6 +817,8 @@ class IndexedPipelineTrainer:
         tokenizer_path: Optional[os.PathLike[str] | str] = None,
         resume_from: Optional[os.PathLike[str] | str] = None,
         weights_only: bool = False,
+        allow_lr_schedule_override: bool = False,
+        allow_accumulation_override: bool = False,
     ):
         trainer_config.validate()
         self.model_config = model_config
@@ -885,14 +922,29 @@ class IndexedPipelineTrainer:
                 "aux_loss_mode": self.cfg.aux_loss_mode,
             },
         }
+        if self.cfg.lr_schedule != "cosine":
+            # Omit default cosine schedule metadata so legacy checkpoints retain
+            # byte-identical training_contract hashes on strict resume.
+            self.training_contract["training"]["lr_schedule"] = self.cfg.lr_schedule
+            self.training_contract["training"]["wsd_decay_updates"] = self.cfg.wsd_decay_updates
+            self.training_contract["training"]["wsd_decay_shape"] = self.cfg.wsd_decay_shape
         self.contract_sha256 = sha256_json(self.training_contract)
 
         # Seed deterministically prior to model construction so all ranks start identically.
         seed_everything(self.cfg.seed, self.device)
         self.model = MindLM(self.model_config)
         self.parent_checkpoint: Optional[str] = None
+        self.resume_overrides: list[str] = []
         loaded_train_state: Optional[dict[str, Any]] = None
         ckpt_dir: Optional[Path] = None
+
+        override_keys: list[str] = []
+        if allow_lr_schedule_override:
+            override_keys.extend(_LR_SCHEDULE_OVERRIDE_KEYS)
+            self.resume_overrides.append("lr_schedule")
+        if allow_accumulation_override:
+            override_keys.extend(_ACCUMULATION_OVERRIDE_KEYS)
+            self.resume_overrides.append("accumulation_steps")
 
         if resume_from is not None:
             ckpt_dir = Path(resume_from)
@@ -906,10 +958,12 @@ class IndexedPipelineTrainer:
                     ckpt_dir / "train_state.pt", map_location="cpu", weights_only=False
                 )
                 validate_contract(
-                    loaded_train_state["contract"],
-                    self.training_contract,
+                    _strip_contract_training_keys(loaded_train_state["contract"], override_keys),
+                    _strip_contract_training_keys(self.training_contract, override_keys),
                     label="strict resume",
                 )
+                if override_keys:
+                    self.parent_checkpoint = str(ckpt_dir.resolve())
 
         self.model.to(self.device)
         # Pre-build RoPE cos/sin table on target device before torch.compile so step 1 has 0 graph breaks.
@@ -1000,7 +1054,10 @@ class IndexedPipelineTrainer:
             self.epoch = int(loaded_train_state["epoch"])
             self.global_update = int(loaded_train_state["global_update"])
             self.epoch_complete = bool(loaded_train_state["epoch_complete"])
-            self.wandb_run_id = loaded_train_state.get("wandb_run_id") or self.wandb_run_id
+            if self.resume_overrides:
+                self.wandb_run_id = self.cfg.wandb_run_id
+            else:
+                self.wandb_run_id = loaded_train_state.get("wandb_run_id") or self.wandb_run_id
             rank_state = loaded_train_state["rank_states"][self.rank]
             self.source_cursors = {int(k): int(v) for k, v in rank_state.get("source_cursors", {}).items()}
             self._rolling_window = deque(
@@ -1021,13 +1078,16 @@ class IndexedPipelineTrainer:
         self._wandb_run: Optional[Any] = None
         if self.rank == 0:
             self.out_dir.mkdir(parents=True, exist_ok=True)
+            contract_payload: dict[str, Any] = {
+                "contract": self.training_contract,
+                "contract_sha256": self.contract_sha256,
+                "parent_checkpoint": self.parent_checkpoint,
+            }
+            if self.resume_overrides:
+                contract_payload["resume_overrides"] = list(self.resume_overrides)
             write_json_atomic(
                 self.out_dir / "training_contract.json",
-                {
-                    "contract": self.training_contract,
-                    "contract_sha256": self.contract_sha256,
-                    "parent_checkpoint": self.parent_checkpoint,
-                },
+                contract_payload,
             )
             if self.cfg.use_wandb_offline:
                 import wandb
@@ -1138,13 +1198,24 @@ class IndexedPipelineTrainer:
         return plan, shard, stream
 
     def _set_lr(self, step: int) -> float:
-        lr = cosine_learning_rate(
-            step=step,
-            total_steps=self.cfg.schedule_updates,
-            warmup_steps=self.cfg.warmup_updates,
-            base_lr=self.cfg.learning_rate,
-            min_lr_ratio=self.cfg.min_lr_ratio,
-        )
+        if self.cfg.lr_schedule == "wsd":
+            lr = wsd_learning_rate(
+                step=step,
+                total_steps=self.cfg.schedule_updates,
+                warmup_steps=self.cfg.warmup_updates,
+                decay_steps=self.cfg.wsd_decay_updates,
+                base_lr=self.cfg.learning_rate,
+                min_lr_ratio=self.cfg.min_lr_ratio,
+                decay_shape=self.cfg.wsd_decay_shape,
+            )
+        else:
+            lr = cosine_learning_rate(
+                step=step,
+                total_steps=self.cfg.schedule_updates,
+                warmup_steps=self.cfg.warmup_updates,
+                base_lr=self.cfg.learning_rate,
+                min_lr_ratio=self.cfg.min_lr_ratio,
+            )
         for group in self.optimizer.param_groups:
             group["lr"] = lr
         return float(lr)

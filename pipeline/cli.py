@@ -329,6 +329,9 @@ def _cmd_train(args: argparse.Namespace) -> int:
             warmup_updates=args.warmup_updates,
             learning_rate=args.learning_rate,
             min_lr_ratio=args.min_lr_ratio,
+            lr_schedule=args.lr_schedule,
+            wsd_decay_updates=args.wsd_decay_updates,
+            wsd_decay_shape=args.wsd_decay_shape,
             weight_decay=args.weight_decay,
             adam_beta1=args.adam_beta1,
             adam_beta2=args.adam_beta2,
@@ -380,6 +383,8 @@ def _cmd_train(args: argparse.Namespace) -> int:
                 tokenizer_path=args.tokenizer_path,
                 resume_from=args.resume_from,
                 weights_only=args.weights_only,
+                allow_lr_schedule_override=args.allow_lr_schedule_override,
+                allow_accumulation_override=args.allow_accumulation_override,
             )
             summary = trainer.train()
         if rank == 0:
@@ -484,6 +489,9 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p_train.add_argument("--warmup_updates", type=int, default=10)
     p_train.add_argument("--learning_rate", type=float, default=5e-4)
     p_train.add_argument("--min_lr_ratio", type=float, default=0.1)
+    p_train.add_argument("--lr_schedule", choices=("cosine", "wsd"), default="cosine")
+    p_train.add_argument("--wsd_decay_updates", type=int, default=0)
+    p_train.add_argument("--wsd_decay_shape", choices=("inv_sqrt", "linear", "cosine"), default="inv_sqrt")
     p_train.add_argument("--weight_decay", type=float, default=0.1)
     p_train.add_argument("--adam_beta1", type=float, default=0.9)
     p_train.add_argument("--adam_beta2", type=float, default=0.95)
@@ -502,6 +510,16 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p_train.add_argument("--gradient_checkpointing", choices=("off", "linear_attn", "all"), default=None)
     p_train.add_argument("--resume_from", default=None)
     p_train.add_argument("--weights_only", action="store_true")
+    p_train.add_argument(
+        "--allow_lr_schedule_override",
+        action="store_true",
+        help="Allow changing LR/schedule fields on strict resume while still checking model/data/batch contracts",
+    )
+    p_train.add_argument(
+        "--allow_accumulation_override",
+        action="store_true",
+        help="Allow changing accumulation_steps on strict resume while keeping microbatch/data cursor continuity",
+    )
     p_train.add_argument("--use_wandb_offline", action="store_true")
     p_train.add_argument("--wandb_project", default="MindLM-Pipeline")
     p_train.add_argument("--wandb_run_name", default=None)

@@ -31,6 +31,42 @@ def cosine_learning_rate(step, total_steps, warmup_steps, base_lr, min_lr_ratio=
     min_lr = base_lr * min_lr_ratio
     return min_lr + 0.5 * (1.0 + math.cos(math.pi * progress)) * (base_lr - min_lr)
 
+
+def wsd_learning_rate(
+    step,
+    total_steps,
+    warmup_steps,
+    decay_steps,
+    base_lr,
+    min_lr_ratio=0.02,
+    decay_shape="inv_sqrt",
+):
+    """Warmup-Stable-Decay schedule; decay_steps=0 keeps LR constant after warmup."""
+    if warmup_steps < 0 or total_steps < 1 or decay_steps < 0 or base_lr <= 0:
+        raise ValueError(
+            "total_steps must be positive, warmup_steps and decay_steps non-negative, and base_lr positive"
+        )
+    if not (0.0 <= min_lr_ratio <= 1.0):
+        raise ValueError("min_lr_ratio must be in [0.0, 1.0]")
+    if decay_shape not in ("inv_sqrt", "linear", "cosine"):
+        raise ValueError(f"unsupported wsd decay_shape: {decay_shape!r}")
+    if warmup_steps > 0 and step < warmup_steps:
+        return float(base_lr * step / warmup_steps)
+    if decay_steps == 0:
+        return float(base_lr)
+    decay_start = max(warmup_steps, total_steps - decay_steps)
+    if step < decay_start:
+        return float(base_lr)
+    progress = min(max((step - decay_start) / max(decay_steps, 1), 0.0), 1.0)
+    min_lr = base_lr * min_lr_ratio
+    if decay_shape == "inv_sqrt":
+        factor = 1.0 - math.sqrt(progress)
+    elif decay_shape == "linear":
+        factor = 1.0 - progress
+    else:
+        factor = 0.5 * (1.0 + math.cos(math.pi * progress))
+    return float(min_lr + (base_lr - min_lr) * factor)
+
 try:
     from .mindlm.config import load_config
     from .mindlm.modeling_mindlm import MindLMConfig

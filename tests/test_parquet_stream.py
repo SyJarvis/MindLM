@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import math
 from pathlib import Path
 import tempfile
 import unittest
@@ -10,6 +12,7 @@ import torch
 
 from mindlm.modeling_mindlm import MindLMConfig
 from pipeline.cli import main as cli_main
+from pipeline.contracts import ContractMismatchError
 from pipeline.parquet_stream import (
     ParquetPretrainRankStream,
     ParquetSourceSpec,
@@ -249,6 +252,100 @@ class ParquetStreamTest(unittest.TestCase):
                     t_full.history[i + 2]["rank_batch_hash"],
                 )
             self.assertIsNotNone(t_part2.history[-1]["val_loss"])
+
+    def test_cosine_to_wsd_and_accumulation_override_resume(self):
+        tok = _TinyTokenizer(vocab_size=64)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            s0_dir = _write_parquet_shards(root, "fineweb-edu-dedup", n_files=2, rgs_per_file=2, rows_per_rg=16, word_repeat=8)
+            s1_dir = _write_parquet_shards(root, "cosmopedia-v2", n_files=2, rgs_per_file=2, rows_per_rg=16, word_repeat=6)
+            idx_dir = root / "idx"
+            rc = cli_main([
+                "prep-parquet-stream",
+                "--input", f"{s0_dir}::fineweb-edu-dedup",
+                "--input", f"{s1_dir}::cosmopedia-v2",
+                "--out_dir", str(idx_dir),
+                "--val_holdout_files", "1",
+                "--val_docs_per_source", "8",
+                "--split_seed", "1337",
+            ])
+            self.assertEqual(rc, 0)
+
+            model_cfg = MindLMConfig(
+                dim=32, n_layers=2, n_heads=4, n_kv_heads=2, linear_attn_heads=2,
+                vocab_size=64, max_seq_len=16, hidden_dim=64, multiple_of=16,
+                layer_types=["attention", "attention"], dropout=0.0,
+            )
+            run_cosine = root / "run_cosine"
+            run_wsd = root / "run_wsd"
+
+            cosine_cfg = TrainerConfig(
+                task="pretrain", max_seq_len=16, batch_size=2, accumulation_steps=2,
+                epochs=1, max_updates=2, schedule_updates=10, warmup_updates=1,
+                learning_rate=5e-4, min_lr_ratio=0.1, lr_schedule="cosine",
+                dtype="float32", seed=1337, num_workers=1, max_inflight=4,
+                eval_interval=0, save_interval=2, eval_batch_size=2, log_interval=0,
+                device="cpu", source_weights={0: 0.85, 1: 0.15},
+            )
+            wsd_cfg = TrainerConfig(
+                task="pretrain", max_seq_len=16, batch_size=2, accumulation_steps=1,
+                epochs=1, max_updates=6, schedule_updates=6, warmup_updates=1,
+                learning_rate=8e-4, min_lr_ratio=0.02, lr_schedule="wsd",
+                wsd_decay_updates=2, wsd_decay_shape="inv_sqrt",
+                dtype="float32", seed=1337, num_workers=1, max_inflight=4,
+                eval_interval=2, save_interval=0, eval_batch_size=2, log_interval=0,
+                device="cpu", source_weights={0: 0.85, 1: 0.15},
+            )
+
+            with open_indexed_backend(idx_dir) as backend:
+                t1 = IndexedPipelineTrainer(model_cfg, cosine_cfg, backend, tok, run_cosine)
+                # Legacy cosine contract omits wsd keys.
+                self.assertNotIn("lr_schedule", t1.training_contract["training"])
+                t1.train()
+                ckpt = run_cosine / "checkpoints" / "update_00000002"
+
+                # Strict resume without overrides must fail.
+                with self.assertRaises(ContractMismatchError):
+                    IndexedPipelineTrainer(model_cfg, wsd_cfg, backend, tok, run_wsd, resume_from=ckpt)
+
+                # Allowing only LR schedule override must still reject accumulation_steps mismatch.
+                with self.assertRaises(ContractMismatchError):
+                    IndexedPipelineTrainer(
+                        model_cfg, wsd_cfg, backend, tok, run_wsd, resume_from=ckpt,
+                        allow_lr_schedule_override=True,
+                    )
+
+                # Allowing both overrides must still reject unrelated contract changes (e.g., seed).
+                bad_seed_cfg = TrainerConfig(**{**wsd_cfg.__dict__, "seed": 9999})
+                with self.assertRaises(ContractMismatchError):
+                    IndexedPipelineTrainer(
+                        model_cfg, bad_seed_cfg, backend, tok, run_wsd, resume_from=ckpt,
+                        allow_lr_schedule_override=True, allow_accumulation_override=True,
+                    )
+
+                # Controlled resume with both overrides succeeds and switches LR + PBT cleanly.
+                t2 = IndexedPipelineTrainer(
+                    model_cfg, wsd_cfg, backend, tok, run_wsd, resume_from=ckpt,
+                    allow_lr_schedule_override=True, allow_accumulation_override=True,
+                )
+                self.assertEqual(t2.global_update, 2)
+                self.assertEqual(t2.training_contract["training"]["lr_schedule"], "wsd")
+                t2.train()
+
+            self.assertEqual(len(t2.history), 4)
+            # Steps 2, 3 are Stable (decay_start = 6 - 2 = 4); step 4 starts decay (progress=0); step 5 decays (progress=0.5).
+            self.assertAlmostEqual(t2.history[0]["lr"], 8e-4, places=9)
+            self.assertAlmostEqual(t2.history[1]["lr"], 8e-4, places=9)
+            self.assertAlmostEqual(t2.history[2]["lr"], 8e-4, places=9)
+            expected_step5 = 8e-4 * 0.02 + (8e-4 - 8e-4 * 0.02) * (1.0 - math.sqrt(0.5))
+            self.assertAlmostEqual(t2.history[3]["lr"], expected_step5, places=9)
+            # Each resumed update consumed 1 microbatch (32 tokens) vs 2 microbatches (64 tokens) before.
+            self.assertEqual(t1.history[0]["supervised_tokens"], 64)
+            self.assertTrue(all(h["supervised_tokens"] == 32 for h in t2.history))
+            # Provenance recorded in training_contract.json.
+            meta = json.loads((run_wsd / "training_contract.json").read_text(encoding="utf-8"))
+            self.assertEqual(meta["resume_overrides"], ["lr_schedule", "accumulation_steps"])
+            self.assertEqual(meta["parent_checkpoint"], str(ckpt.resolve()))
 
 
 if __name__ == "__main__":

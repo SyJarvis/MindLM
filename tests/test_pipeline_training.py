@@ -10,6 +10,7 @@ from contextlib import redirect_stdout
 from datetime import timedelta
 import io
 import json
+import math
 from pathlib import Path
 import sys
 import tempfile
@@ -221,6 +222,101 @@ def _ddp_gradient_equivalence_worker(rank: int, world_size: int, directory: str,
         dist.barrier()
     finally:
         dist.destroy_process_group()
+
+
+def _ddp_zero1_wsd_override_worker(rank: int, world_size: int, directory: str):
+    """2-rank ZeRO-1 MoE strict resume: Cosine (accum=2) -> WSD (accum=1) with overrides."""
+    root = Path(directory)
+    dist.init_process_group(
+        "gloo",
+        init_method=(root / "rendezvous").as_uri(),
+        rank=rank,
+        world_size=world_size,
+        timeout=timedelta(seconds=60),
+    )
+    try:
+        idx_dir = root / "idx"
+        run1 = root / "run1"
+        run2 = root / "run2"
+        tok = SmallPretrainTokenizer()
+        model_cfg = make_small_model_config(use_moe=True)
+
+        cfg1 = TrainerConfig(
+            task="pretrain",
+            max_seq_len=6,
+            batch_size=1,
+            accumulation_steps=2,
+            epochs=2,
+            max_updates=2,
+            schedule_updates=8,
+            warmup_updates=1,
+            learning_rate=5e-4,
+            min_lr_ratio=0.1,
+            lr_schedule="cosine",
+            dtype="float32",
+            zero_stage=1,
+            seed=1337,
+            num_workers=0,
+            max_inflight=4,
+            eval_interval=0,
+            save_interval=2,
+            eval_batch_size=2,
+            log_interval=0,
+            device="cpu",
+        )
+        cfg2 = TrainerConfig(
+            task="pretrain",
+            max_seq_len=6,
+            batch_size=1,
+            accumulation_steps=1,
+            epochs=2,
+            max_updates=5,
+            schedule_updates=5,
+            warmup_updates=1,
+            learning_rate=6e-4,
+            min_lr_ratio=0.02,
+            lr_schedule="wsd",
+            wsd_decay_updates=2,
+            wsd_decay_shape="linear",
+            dtype="float32",
+            zero_stage=1,
+            seed=1337,
+            num_workers=0,
+            max_inflight=4,
+            eval_interval=0,
+            save_interval=5,
+            eval_batch_size=2,
+            log_interval=0,
+            device="cpu",
+        )
+        with JsonlIndexedBackend(idx_dir) as backend:
+            t1 = IndexedPipelineTrainer(model_cfg, cfg1, backend, tok, run1)
+            t1.train()
+            dist.barrier()
+            ckpt = run1 / "checkpoints" / "update_00000002"
+            t2 = IndexedPipelineTrainer(
+                model_cfg,
+                cfg2,
+                backend,
+                tok,
+                run2,
+                resume_from=ckpt,
+                allow_lr_schedule_override=True,
+                allow_accumulation_override=True,
+            )
+            t2.train()
+            if rank == 0:
+                assert len(t2.history) == 3, f"expected 3 resumed updates, got {len(t2.history)}"
+                # decay_start = 5 - 2 = 3: step 2 stable (6e-4), step 3 decay start (6e-4), step 4 midpoint (linear 0.5)
+                assert abs(t2.history[0]["lr"] - 6e-4) < 1e-9
+                assert abs(t2.history[1]["lr"] - 6e-4) < 1e-9
+                expected_mid = 6e-4 * 0.02 + (6e-4 - 6e-4 * 0.02) * 0.5
+                assert abs(t2.history[2]["lr"] - expected_mid) < 1e-9
+                assert all(math.isfinite(h["loss"]) for h in t2.history)
+                assert (run2 / "checkpoints" / "update_00000005" / "COMMIT_MANIFEST.json").is_file()
+    finally:
+        if dist.is_initialized():
+            dist.destroy_process_group()
 
 
 def _ddp_resume_and_eof_worker(rank: int, world_size: int, directory: str, zero_stage: int, use_moe: bool):
@@ -1087,6 +1183,36 @@ class PipelineTrainingTest(unittest.TestCase):
         self.assertEqual(parsed.command, "train")
         self.assertEqual(parsed.task, "sft")
         self.assertEqual(parsed.eligibility_dir, "/tmp/elig")
+        self.assertEqual(parsed.lr_schedule, "cosine")
+        self.assertFalse(parsed.allow_lr_schedule_override)
+        self.assertFalse(parsed.allow_accumulation_override)
+
+        parsed_wsd = cli.parse_args(
+            [
+                "train",
+                "--index_dir",
+                "/tmp/idx",
+                "--out_dir",
+                "/tmp/out",
+                "--model_config",
+                "mindlm_7b_a1b_qwentk",
+                "--tokenizer_path",
+                "/tmp/tok",
+                "--lr_schedule",
+                "wsd",
+                "--wsd_decay_updates",
+                "9537",
+                "--wsd_decay_shape",
+                "linear",
+                "--allow_lr_schedule_override",
+                "--allow_accumulation_override",
+            ]
+        )
+        self.assertEqual(parsed_wsd.lr_schedule, "wsd")
+        self.assertEqual(parsed_wsd.wsd_decay_updates, 9537)
+        self.assertEqual(parsed_wsd.wsd_decay_shape, "linear")
+        self.assertTrue(parsed_wsd.allow_lr_schedule_override)
+        self.assertTrue(parsed_wsd.allow_accumulation_override)
 
         class MinimalChatTokenizer:
             eos_token = "</s>"
@@ -1250,6 +1376,20 @@ class PipelineTrainingTest(unittest.TestCase):
             self.assertEqual(summary["history_len"], 2)
             contract = json.loads((out_dir / "training_contract.json").read_text(encoding="utf-8"))["contract"]
             self.assertIn("eligibility_manifest_sha256", contract["data"])
+
+    def test_ddp_zero1_moe_cosine_to_wsd_and_accumulation_override_resume(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "docs.jsonl"
+            with src.open("w", encoding="utf-8") as stream:
+                for i in range(48):
+                    stream.write(json.dumps({"text": f"doc {i} " + ("alpha beta gamma " * 4)}) + "\n")
+            prepare_jsonl_index(
+                [SourceSpec(str(src), "s0", "web")],
+                root / "idx",
+                PrepConfig(task="pretrain", split_seed=77, val_ppm=100_000, test_ppm=0),
+            )
+            _spawn_distributed(_ddp_zero1_wsd_override_worker, 2, (2, tmp))
 
 
 if __name__ == "__main__":

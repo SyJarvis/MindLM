@@ -1,6 +1,7 @@
 """Shared masked-loss numerics and training-checkpoint serialization."""
 
 import copy
+import math
 import tempfile
 import unittest
 
@@ -213,6 +214,59 @@ class CheckpointTest(unittest.TestCase):
         self.assertEqual(checkpoint["training_stage"], "pretrain")
         self.assertEqual(checkpoint["step"], 7)
         self.assertEqual(set(training_utils.extract_model_state(checkpoint)), set(model.state_dict()))
+
+
+class WSDLearningRateTest(unittest.TestCase):
+    def test_indefinite_stable_when_decay_steps_zero(self):
+        self.assertAlmostEqual(
+            training_utils.wsd_learning_rate(0, 100, 10, 0, 1e-3, min_lr_ratio=0.02),
+            0.0,
+        )
+        self.assertAlmostEqual(
+            training_utils.wsd_learning_rate(5, 100, 10, 0, 1e-3, min_lr_ratio=0.02),
+            5e-4,
+        )
+        for step in (10, 50, 100, 5000):
+            self.assertAlmostEqual(
+                training_utils.wsd_learning_rate(step, 100, 10, 0, 1e-3, min_lr_ratio=0.02),
+                1e-3,
+            )
+
+    def test_decay_shapes_and_endpoints(self):
+        # total=100, warmup=10, decay=20 -> decay_start=80
+        for shape in ("inv_sqrt", "linear", "cosine"):
+            self.assertAlmostEqual(
+                training_utils.wsd_learning_rate(79, 100, 10, 20, 1e-3, min_lr_ratio=0.02, decay_shape=shape),
+                1e-3,
+            )
+            self.assertAlmostEqual(
+                training_utils.wsd_learning_rate(80, 100, 10, 20, 1e-3, min_lr_ratio=0.02, decay_shape=shape),
+                1e-3,
+            )
+            self.assertAlmostEqual(
+                training_utils.wsd_learning_rate(100, 100, 10, 20, 1e-3, min_lr_ratio=0.02, decay_shape=shape),
+                2e-5,
+            )
+            self.assertAlmostEqual(
+                training_utils.wsd_learning_rate(120, 100, 10, 20, 1e-3, min_lr_ratio=0.0, decay_shape=shape),
+                0.0,
+            )
+        # Midpoint (progress=0.5): inv_sqrt < linear == cosine
+        mid_inv = training_utils.wsd_learning_rate(90, 100, 10, 20, 1.0, min_lr_ratio=0.0, decay_shape="inv_sqrt")
+        mid_lin = training_utils.wsd_learning_rate(90, 100, 10, 20, 1.0, min_lr_ratio=0.0, decay_shape="linear")
+        mid_cos = training_utils.wsd_learning_rate(90, 100, 10, 20, 1.0, min_lr_ratio=0.0, decay_shape="cosine")
+        self.assertAlmostEqual(mid_inv, 1.0 - math.sqrt(0.5), places=6)
+        self.assertAlmostEqual(mid_lin, 0.5, places=6)
+        self.assertAlmostEqual(mid_cos, 0.5, places=6)
+        self.assertLess(mid_inv, mid_lin)
+
+    def test_invalid_arguments_rejected(self):
+        with self.assertRaises(ValueError):
+            training_utils.wsd_learning_rate(0, 100, 10, -1, 1e-3)
+        with self.assertRaises(ValueError):
+            training_utils.wsd_learning_rate(0, 100, 10, 10, 1e-3, decay_shape="exp")
+        with self.assertRaises(ValueError):
+            training_utils.wsd_learning_rate(0, 100, 10, 10, 1e-3, min_lr_ratio=1.5)
 
 
 if __name__ == "__main__":
