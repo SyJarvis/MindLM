@@ -5,7 +5,15 @@ from pathlib import Path
 
 
 CONFIG_DIR = Path(__file__).resolve().parent.parent / "config"
-SUPPORTED_CONFIGS = ("mindlm_0.2b_gdn", "mindlm_0.3b", "mindlm_0.3b_qwentk", "mindlm_7b_a1b", "mindlm_7b_a1b_qwentk")
+SUPPORTED_CONFIGS = (
+    "mindlm_0.2b_gdn",
+    "mindlm_0.3b",
+    "mindlm_0.3b_qwentk",
+    "mindlm_0.3b_qwentk_qknorm",
+    "mindlm_7b_a1b",
+    "mindlm_7b_a1b_qwentk",
+    "mindlm_7b_a1b_qwentk_qknorm",
+)
 
 
 def load_config(name: str) -> dict:

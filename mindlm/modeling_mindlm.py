@@ -274,6 +274,13 @@ class Attention(nn.Module):
         self.wk = nn.Linear(args.dim, self.n_kv_heads * self.head_dim, bias=False)
         self.wv = nn.Linear(args.dim, self.n_kv_heads * self.head_dim, bias=False)
         self.wo = nn.Linear(args.n_heads * self.head_dim, args.dim, bias=False)
+        self.use_qk_norm = bool(getattr(args, "use_qk_norm", False))
+        if self.use_qk_norm:
+            self.q_norm = RMSNorm(self.head_dim, eps=args.norm_eps)
+            self.k_norm = RMSNorm(self.head_dim, eps=args.norm_eps)
+        else:
+            self.q_norm = None
+            self.k_norm = None
 
         self.attn_dropout = nn.Dropout(args.dropout)
         self.resid_dropout = nn.Dropout(args.dropout)
@@ -316,6 +323,9 @@ class Attention(nn.Module):
         xq = self.wq(x).view(bsz, seqlen, self.n_local_heads, self.head_dim)
         xk = self.wk(x).view(bsz, seqlen, self.n_local_kv_heads, self.head_dim)
         xv = self.wv(x).view(bsz, seqlen, self.n_local_kv_heads, self.head_dim)
+        if self.q_norm is not None:
+            xq = self.q_norm(xq)
+            xk = self.k_norm(xk)
         if pos_cis is not None:
             xq, xk = apply_rotary_emb(xq, xk, pos_cis)
 
@@ -785,6 +795,7 @@ class MindLMConfig(PretrainedConfig):
         # ========== 归一化与FFN参数 ==========
         dropout: float = 0.0,             # Dropout 比率，预训练通常为 0
         norm_eps: float = 1e-6,           # RMSNorm 的 epsilon，防止除零
+        use_qk_norm: bool = False,        # 是否在标准 Attention 的 RoPE 前启用 per-head QK RMSNorm
         hidden_dim: int = None,           # FFN 隐藏维度，None 时自动计算为 int(2*4*dim/3)
         multiple_of: int = 256,           # FFN hidden_dim 对齐到此值的倍数，提高硬件利用率
         # ========== MoE FFN ==========
@@ -828,6 +839,9 @@ class MindLMConfig(PretrainedConfig):
         self.max_seq_len = max_seq_len    # 最大序列长度
         self.dropout = dropout            # Dropout
         self.norm_eps = norm_eps          # RMSNorm epsilon
+        if type(use_qk_norm) is not bool:
+            raise ValueError("use_qk_norm must be a boolean")
+        self.use_qk_norm = use_qk_norm
         self.hidden_dim = hidden_dim      # FFN 隐藏维度
         self.multiple_of = multiple_of    # FFN 维度对齐基数
         self.use_moe = use_moe
@@ -908,6 +922,14 @@ class MindLMConfig(PretrainedConfig):
                 raise ValueError("routed_scaling_factor must be finite and positive")
             if not math.isfinite(aux_loss_alpha) or aux_loss_alpha < 0:
                 raise ValueError("aux_loss_alpha must be finite and nonnegative")
+
+    def to_dict(self):
+        output = super().to_dict()
+        # Omit the default False flag so existing configs keep byte-identical
+        # training_contract hashes for strict resume of legacy checkpoints.
+        if not self.use_qk_norm:
+            output.pop("use_qk_norm", None)
+        return output
 
 class TransformerBlock(nn.Module):
     """MindLM Transformer块"""

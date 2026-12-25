@@ -486,5 +486,137 @@ class AttentionBackendTest(unittest.TestCase):
         self.assertTrue(received["use_qk_l2norm_in_kernel"])
 
 
+class QKNormTest(unittest.TestCase):
+    def test_qknorm_named_config_matches_03b_qwentk_except_flag(self):
+        base = load_config("mindlm_0.3b_qwentk")
+        qk = load_config("mindlm_0.3b_qwentk_qknorm")
+        self.assertEqual(set(qk.keys()) - set(base.keys()), {"use_qk_norm"})
+        self.assertTrue(qk["use_qk_norm"])
+        for key, value in base.items():
+            self.assertEqual(qk[key], value, f"mismatch on {key}")
+
+    def test_qknorm_named_7b_a1b_config_and_hybrid_moe_layer_targeting(self):
+        base = load_config("mindlm_7b_a1b_qwentk")
+        qk = load_config("mindlm_7b_a1b_qwentk_qknorm")
+        self.assertEqual(set(qk.keys()) - set(base.keys()), {"use_qk_norm"})
+        self.assertTrue(qk["use_qk_norm"])
+        for key, value in base.items():
+            if key == "model_name":
+                self.assertEqual(qk[key], "MindLM-7B-A1B-QwenTK-QKNorm")
+            else:
+                self.assertEqual(qk[key], value, f"mismatch on {key}")
+        self.assertEqual(qk["layer_types"].count("attention"), 6)
+        self.assertEqual(qk["layer_types"].count("linear_attention"), 18)
+
+        # In a hybrid GDN + GQA model, QK-Norm attaches only to standard Attention layers.
+        cfg = small_config(
+            dim=32,
+            n_layers=2,
+            n_heads=4,
+            n_kv_heads=2,
+            linear_attn_heads=2,
+            use_qk_norm=True,
+            layer_types=["linear_attention", "attention"],
+        )
+        model = MindLM(cfg).train()
+        self.assertIsInstance(model.layers[0].attention, GatedDeltaNet)
+        self.assertFalse(hasattr(model.layers[0].attention, "q_norm"))
+        self.assertIsInstance(model.layers[1].attention, Attention)
+        self.assertIsInstance(model.layers[1].attention.q_norm, modeling_mindlm.RMSNorm)
+        self.assertIsInstance(model.layers[1].attention.k_norm, modeling_mindlm.RMSNorm)
+        x = torch.randint(0, cfg.vocab_size, (2, 6))
+        out = model(input_ids=x)
+        loss = F.cross_entropy(out.logits[:, :-1].reshape(-1, cfg.vocab_size), x[:, 1:].reshape(-1))
+        loss.backward()
+        self.assertTrue(torch.isfinite(model.layers[1].attention.q_norm.weight.grad).all())
+        self.assertTrue(torch.isfinite(model.layers[1].attention.k_norm.weight.grad).all())
+
+    def test_legacy_config_omits_default_use_qk_norm_from_to_dict(self):
+        cfg = MindLMConfig(**load_config("mindlm_0.3b_qwentk"))
+        self.assertFalse(cfg.use_qk_norm)
+        serialized = cfg.to_dict()
+        self.assertNotIn("use_qk_norm", serialized)
+        restored = MindLMConfig.from_dict(serialized)
+        self.assertFalse(restored.use_qk_norm)
+        model = MindLM(small_config(layer_types=["attention", "attention"]))
+        self.assertIsNone(model.layers[0].attention.q_norm)
+        self.assertIsNone(model.layers[0].attention.k_norm)
+        self.assertFalse(any("q_norm" in k or "k_norm" in k for k in model.state_dict()))
+
+    def test_qknorm_rejects_non_bool(self):
+        with self.assertRaisesRegex(ValueError, "use_qk_norm must be a boolean"):
+            small_config(use_qk_norm=1)
+
+    def test_qknorm_applies_per_head_rmsnorm_before_rope_and_trains_and_roundtrips(self):
+        import tempfile
+
+        torch.manual_seed(77)
+        cfg = small_config(
+            dim=32,
+            n_layers=2,
+            n_heads=4,
+            n_kv_heads=2,
+            norm_eps=1e-5,
+            use_qk_norm=True,
+            layer_types=["attention", "attention"],
+        )
+        self.assertTrue(cfg.to_dict()["use_qk_norm"])
+        model = MindLM(cfg).train()
+        attn = model.layers[0].attention
+        self.assertIsInstance(attn.q_norm, modeling_mindlm.RMSNorm)
+        self.assertIsInstance(attn.k_norm, modeling_mindlm.RMSNorm)
+        self.assertEqual(tuple(attn.q_norm.weight.shape), (8,))
+        self.assertEqual(tuple(attn.k_norm.weight.shape), (8,))
+        self.assertEqual(attn.q_norm.eps, 1e-5)
+        self.assertEqual(attn.k_norm.eps, 1e-5)
+        torch.testing.assert_close(attn.q_norm.weight, torch.ones(8))
+        torch.testing.assert_close(attn.k_norm.weight, torch.ones(8))
+
+        # Verify exact numerical equivalence: QK-Norm strictly before RoPE.
+        x = torch.randn(2, 6, 32)
+        pos_cis = modeling_mindlm.precompute_rope_cos_sin(8, 6)
+        actual = attn(x, pos_cis)
+        xq = attn.wq(x).view(2, 6, 4, 8)
+        xk = attn.wk(x).view(2, 6, 2, 8)
+        xv = attn.wv(x).view(2, 6, 2, 8)
+        xq = attn.q_norm(xq)
+        xk = attn.k_norm(xk)
+        xq, xk = modeling_mindlm.apply_rotary_emb(xq, xk, pos_cis)
+        xk = modeling_mindlm.repeat_kv(xk, 2).transpose(1, 2)
+        xv = modeling_mindlm.repeat_kv(xv, 2).transpose(1, 2)
+        ref = F.scaled_dot_product_attention(xq.transpose(1, 2), xk, xv, is_causal=True)
+        ref = attn.wo(ref.transpose(1, 2).contiguous().view(2, 6, 32))
+        torch.testing.assert_close(actual, ref)
+
+        # Verify backward updates q_norm / k_norm weights cleanly.
+        input_ids = torch.randint(0, cfg.vocab_size, (2, 6))
+        out = model(input_ids=input_ids)
+        loss = F.cross_entropy(out.logits[:, :-1].reshape(-1, cfg.vocab_size), input_ids[:, 1:].reshape(-1))
+        loss.backward()
+        for layer in model.layers:
+            self.assertIsNotNone(layer.attention.q_norm.weight.grad)
+            self.assertIsNotNone(layer.attention.k_norm.weight.grad)
+            self.assertTrue(torch.isfinite(layer.attention.q_norm.weight.grad).all())
+            self.assertTrue(torch.isfinite(layer.attention.k_norm.weight.grad).all())
+            self.assertGreater(layer.attention.q_norm.weight.grad.abs().sum().item(), 0.0)
+            self.assertGreater(layer.attention.k_norm.weight.grad.abs().sum().item(), 0.0)
+
+        # Verify KV-cache decoding parity and HF save/reload round-trip.
+        model.eval()
+        with torch.no_grad():
+            full = model(input_ids=input_ids).logits
+            prefill = model(input_ids=input_ids[:, :4], use_cache=True)
+            step = model(input_ids=input_ids[:, 4:], past_key_values=prefill.past_key_values, use_cache=True)
+            torch.testing.assert_close(step.logits, full[:, 4:], atol=1e-5, rtol=1e-5)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            model.save_pretrained(tmpdir)
+            reloaded = MindLM.from_pretrained(tmpdir).eval()
+            self.assertTrue(reloaded.config.use_qk_norm)
+            self.assertIsInstance(reloaded.layers[0].attention.q_norm, modeling_mindlm.RMSNorm)
+            with torch.no_grad():
+                torch.testing.assert_close(reloaded(input_ids=input_ids).logits, full, atol=0, rtol=0)
+
+
 if __name__ == "__main__":
     unittest.main()
